@@ -134,7 +134,11 @@ async function main() {
   const thumbnailer = new Thumbnailer(() => storage.root);
   // Face recognition (optional): detects + clusters faces so the gallery can be
   // searched by person. Disables itself cleanly if its ML deps aren't installed.
-  const faceStore = new FaceStore(() => storage.root, thumbnailer);
+  // `facePace` (gentle/balanced/faster) controls how much CPU the background
+  // scan uses; default gentle so it sips CPU.
+  const faceStore = new FaceStore(() => storage.root, thumbnailer, {
+    getPace: () => prefs.facePace || 'gentle',
+  });
   const trashStore = new TrashStore(() => storage.root);
   await trashStore.init(); // loads + purges items past the 30-day window
 
@@ -319,6 +323,8 @@ async function main() {
       lastUploadAt,
       trashCount: trashStore.count(),
       mirror: mirrorStatus(),
+      faceSearch: faceStore.available,
+      facePace: prefs.facePace || 'gentle',
     };
   }
 
@@ -525,6 +531,14 @@ async function main() {
     async setNotifications(enabled) {
       notifier.enabled = enabled;
       prefs.notificationsEnabled = enabled;
+      savePrefs(prefs);
+      return getStatus();
+    },
+    // How hard the background face scan works (gentle/balanced/faster). Takes
+    // effect immediately for pacing; more workers spin up on the next scan.
+    async setFacePace(pace) {
+      const allowed = ['gentle', 'balanced', 'faster'];
+      prefs.facePace = allowed.includes(pace) ? pace : 'gentle';
       savePrefs(prefs);
       return getStatus();
     },

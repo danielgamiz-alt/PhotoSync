@@ -119,6 +119,10 @@ function render(s) {
   $('notifications').disabled = !s.notificationsAvailable;
   $('notifyUnavailable').classList.toggle('hidden', s.notificationsAvailable);
 
+  // Face-search settings appear only when the feature is available on this PC.
+  $('faceCard').classList.toggle('hidden', !s.faceSearch);
+  if (s.faceSearch && s.facePace) setInput($('facePace'), s.facePace);
+
   if (s.version) {
     $('appVersion').textContent = 'v' + s.version;
     $('aboutVersion').textContent = 'v' + s.version;
@@ -303,6 +307,10 @@ $('autostart').onchange = action(async (e) => {
 
 $('notifications').onchange = action(async (e) => {
   render(await api('/api/notifications', 'POST', { enabled: e.target.checked }));
+});
+
+$('facePace').onchange = action(async (e) => {
+  render(await api('/api/face-pace', 'POST', { pace: e.target.value }));
 });
 
 $('copyUrl').onclick = () => {

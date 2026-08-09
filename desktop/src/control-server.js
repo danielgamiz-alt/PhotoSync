@@ -316,6 +316,11 @@ async function route(req, res, deps) {
     return sendJson(res, 200, await deps.setNotifications(!!body.enabled));
   }
 
+  if (p === '/api/face-pace' && req.method === 'POST') {
+    const body = await readJson(req);
+    return sendJson(res, 200, await deps.setFacePace(typeof body.pace === 'string' ? body.pace : 'gentle'));
+  }
+
   if (p === '/api/open-folder' && req.method === 'POST') {
     deps.openFolder();
     return sendJson(res, 200, { ok: true });

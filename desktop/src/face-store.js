@@ -3,314 +3,268 @@
 const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
-const os = require('os');
 const { Worker } = require('worker_threads');
 
 const { THUMB_DIR } = require('./gallery-store');
-const { Clusterer } = require('./face-cluster');
+const { Clusterer, normalize, DIM } = require('./face-cluster');
 
-// Face recognition is a pure enhancement layered on top of the thumbnail cache.
-// It needs the full ML stack AND sharp (to decode thumbnails). If any piece is
-// missing the whole feature disables cleanly — the dashboard hides the search
-// bar and everything else works exactly as before. See face-search notes: the
-// stack is deliberately WASM (no native tfjs-node build).
+// Face recognition (InsightFace: SCRFD + ArcFace via onnxruntime-node) is an
+// optional enhancement layered on the thumbnail cache. It needs onnxruntime,
+// sharp, and the model files present; otherwise the whole feature disables
+// cleanly and the dashboard hides the search bar.
+const MODELS_DIR = path.join(__dirname, '..', 'models', 'buffalo_s');
+const DET_FILE = 'det_500m.onnx';
+const REC_FILE = 'w600k_mbf.onnx';
+
+// Bumped when anything about how embeddings are produced changes (model, align,
+// format). A mismatch on load discards the old face data and re-scans, so we
+// never mix embeddings from two different engines in one cluster space.
+const ENGINE = 'buffalo_s.v1';
+
+const FACES_FILE = 'faces.json';
+const PEOPLE_FILE = 'people.json';
+const NAMES_FILE = 'names.json';
+const FACE_CROP_DIR = 'faces';
+const AVATAR_SIZE = 128;
+const AVATAR_MARGIN = 0.4;
+const MAX_NAME_LEN = 80;
+const QUANT = 127; // int8 quantization scale for persisted embeddings
+// After this many newly-embedded faces, re-cluster from scratch (cheap — pure
+// vector math on cached embeddings) so groups stay clean as the scan proceeds.
+const RECLUSTER_EVERY = 400;
+const WORKER_TIMEOUT_MS = 60000;
+
+// CPU pacing presets. `duty` = fraction of wall-clock the scan spends working
+// (the rest it sleeps), so "gentle" sips CPU in the background even though it
+// takes longer. `intraOp` caps onnxruntime's own thread pool per worker.
+const PACES = {
+  gentle: { workers: 1, intraOp: 2, duty: 0.35 },
+  balanced: { workers: 1, intraOp: 3, duty: 0.65 },
+  faster: { workers: 2, intraOp: 4, duty: 1.0 },
+};
+const DEFAULT_PACE = 'gentle';
+
 function depsAvailable() {
-  for (const m of ['@vladmandic/face-api', '@tensorflow/tfjs', '@tensorflow/tfjs-backend-wasm', 'sharp']) {
-    try {
-      require.resolve(m);
-    } catch {
-      return false;
-    }
+  for (const m of ['onnxruntime-node', 'sharp']) {
+    try { require.resolve(m); } catch { return false; }
   }
-  return true;
+  return fs.existsSync(path.join(MODELS_DIR, DET_FILE)) && fs.existsSync(path.join(MODELS_DIR, REC_FILE));
 }
 
 let sharp = null;
-try {
-  sharp = require('sharp');
-} catch {
-  sharp = null;
-}
-
-const FACES_FILE = 'faces.json'; // { <hash>: { faces: [{ box, score, desc, person }] } }
-const PEOPLE_FILE = 'people.json'; // serialised Clusterer
-// Person names, keyed by a stable content-addressed anchor face ("<hash>:<idx>")
-// rather than a cluster id — cluster ids get reassigned when clustering is
-// rebuilt (e.g. after a delete), but the anchor face is permanent, so the name
-// re-attaches to whichever cluster that face lands in. { "<hash>:<idx>": name }
-const NAMES_FILE = 'names.json';
-const MAX_NAME_LEN = 80;
-const FACE_CROP_DIR = 'faces'; // avatar crops live under .thumbs/faces/
-const DETECT_THUMB = 512; // detect on the 512px grid thumbnail (already cached)
-const AVATAR_SIZE = 128; // square avatar crop, in px
-const AVATAR_MARGIN = 0.4; // grow the detection box this fraction on each side
-const FACE_WORKER = path.join(__dirname, 'face-worker.js');
-const WORKER_TIMEOUT_MS = 30000;
-// Detection saturates a core; keep the pool small so it coexists with the HEIC
-// pool and the main HTTP thread. This runs entirely in the background.
-const POOL_SIZE = Math.max(1, Math.min(2, os.cpus().length - 2));
-// Only clusters with at least this many photos are surfaced as "people" — a
-// one-off face (a passer-by, a photo on a wall) isn't someone you search for.
-const MIN_PERSON_SIZE = 2;
+try { sharp = require('sharp'); } catch { sharp = null; }
 
 class FaceStore {
   /**
-   * @param {() => string} getRoot   current storage root (changes with folder)
-   * @param {Thumbnailer}  thumbnailer  reused to guarantee the 512px thumbnail
-   *   (and its HEIC/format handling) that detection runs on.
+   * @param {() => string} getRoot     current storage root
+   * @param {Thumbnailer}  thumbnailer used for the HEIC-safe full-frame input
+   * @param {object}       [options]   { getPace: () => 'gentle'|'balanced'|'faster' }
    */
-  constructor(getRoot, thumbnailer) {
+  constructor(getRoot, thumbnailer, options = {}) {
     this.getRoot = getRoot;
     this.thumbnailer = thumbnailer;
+    this.getPace = options.getPace || (() => DEFAULT_PACE);
     this._enabled = depsAvailable() && sharp !== null;
-    this._faces = null; // Map<hash, { faces:[...] }>, lazily loaded
-    this._clusterer = null; // Clusterer, lazily loaded
-    this._names = null; // Map<"<hash>:<idx>", name>, lazily loaded
-    this._dirtyFaces = false;
+    this._items = null;      // Map<hash, { faces:[{box,score,person,emb:Float32}] }>
+    this._clusterer = null;
+    this._names = null;      // Map<"<hash>:<idx>", name>
+    this._dirtyItems = false;
     this._dirtyPeople = false;
     this._dirtyNames = false;
     this._saveTimer = null;
     this._warmupAbort = false;
-    this._pool = []; // { worker, busy }
-    this._queue = []; // { thumbPath, resolve }
-    this._jobs = new Map(); // jobId -> { slot, resolve, timer }
+    this._sinceRecluster = 0;
+    this._pool = [];         // { worker, busy }
+    this._queue = [];        // { imgPath, resolve }
+    this._jobs = new Map();  // jobId -> { slot, resolve, timer }
     this._nextJob = 1;
   }
 
-  get available() {
-    return this._enabled;
-  }
+  get available() { return this._enabled; }
+
+  _pace() { return PACES[this.getPace()] || PACES[DEFAULT_PACE]; }
 
   // ---- persistence ---------------------------------------------------------
 
-  _facesFile() {
-    return path.join(this.getRoot(), THUMB_DIR, FACES_FILE);
+  _file(name) { return path.join(this.getRoot(), THUMB_DIR, name); }
+
+  _loadItems() {
+    if (this._items) return this._items;
+    this._items = new Map();
+    try {
+      const obj = JSON.parse(fs.readFileSync(this._file(FACES_FILE), 'utf8'));
+      if (obj && obj.engine === ENGINE && obj.items) {
+        for (const [hash, rec] of Object.entries(obj.items)) {
+          const faces = (rec.faces || []).map((f) => ({
+            box: f.box, score: f.score, person: f.person == null ? null : f.person,
+            emb: f.e ? dequant(f.e) : null,
+          }));
+          this._items.set(hash, { faces });
+        }
+      } else if (obj && obj.engine !== ENGINE) {
+        // A different engine produced the old data — discard it and re-scan.
+        this._wipeStale();
+      }
+    } catch {
+      this._items = new Map();
+    }
+    return this._items;
   }
 
-  _peopleFile() {
-    return path.join(this.getRoot(), THUMB_DIR, PEOPLE_FILE);
+  // Remove artifacts from a previous engine so nothing stale is served or mixed
+  // into the new cluster space. Best-effort and synchronous-safe.
+  _wipeStale() {
+    for (const f of [FACES_FILE, PEOPLE_FILE, NAMES_FILE]) {
+      try { fs.unlinkSync(this._file(f)); } catch { /* ignore */ }
+    }
+    try { fs.rmSync(this._file(FACE_CROP_DIR), { recursive: true, force: true }); } catch { /* ignore */ }
+    this._items = new Map();
+    this._clusterer = new Clusterer();
+    this._names = new Map();
   }
 
-  _namesFile() {
-    return path.join(this.getRoot(), THUMB_DIR, NAMES_FILE);
+  _loadClusterer() {
+    if (this._clusterer) return this._clusterer;
+    try {
+      this._clusterer = Clusterer.fromJSON(JSON.parse(fs.readFileSync(this._file(PEOPLE_FILE), 'utf8')));
+    } catch {
+      this._clusterer = new Clusterer();
+    }
+    return this._clusterer;
   }
 
   _loadNames() {
     if (this._names) return this._names;
     try {
-      this._names = new Map(Object.entries(JSON.parse(fs.readFileSync(this._namesFile(), 'utf8'))));
+      this._names = new Map(Object.entries(JSON.parse(fs.readFileSync(this._file(NAMES_FILE), 'utf8'))));
     } catch {
       this._names = new Map();
     }
     return this._names;
   }
 
-  /**
-   * Map of clusterId -> name, resolved from the anchor faces in names.json.
-   * Each anchor ("<hash>:<idx>") is looked up in faces.json to find the cluster
-   * that face currently belongs to, so names follow their person across
-   * re-clustering. Cheap to recompute (there are only as many entries as named
-   * people), so we don't cache it.
-   */
-  _clusterNames() {
-    const map = new Map();
-    const faces = this._loadFaces();
-    for (const [key, name] of this._loadNames()) {
-      const { hash, idx } = parseAnchor(key);
-      const rec = faces.get(hash);
-      const person = rec && rec.faces && rec.faces[idx] && rec.faces[idx].person;
-      if (person != null && !map.has(person)) map.set(person, name);
-    }
-    return map;
-  }
-
-  /**
-   * Give a person (cluster) a name, or clear it with an empty string. The name
-   * is anchored to a stable face so it survives re-clustering: we reuse the
-   * cluster's existing anchor if it already has one, otherwise anchor to its
-   * representative face. Returns { ok, name }.
-   */
-  setName(clusterId, rawName) {
-    if (!this._enabled) return { ok: false };
-    const id = Number(clusterId);
-    const cluster = this._loadClusterer().clusters.find((c) => c.id === id);
-    if (!cluster) return { ok: false };
-    const names = this._loadNames();
-    const faces = this._loadFaces();
-    const name = String(rawName || '').trim().slice(0, MAX_NAME_LEN);
-
-    // Reuse an existing anchor for this cluster if there is one, so renaming
-    // updates in place rather than piling up stale anchors.
-    let anchorKey = null;
-    for (const [key] of names) {
-      const { hash, idx } = parseAnchor(key);
-      const rec = faces.get(hash);
-      const person = rec && rec.faces && rec.faces[idx] && rec.faces[idx].person;
-      if (person === id) {
-        anchorKey = key;
-        break;
-      }
-    }
-    if (!anchorKey) {
-      if (!cluster.rep) return { ok: false };
-      anchorKey = `${cluster.rep.hash}:${cluster.rep.faceIdx}`;
-    }
-
-    if (name) names.set(anchorKey, name);
-    else names.delete(anchorKey);
-    this._dirtyNames = true;
-    this._scheduleSave();
-    return { ok: true, name: name || null };
-  }
-
-  _loadFaces() {
-    if (this._faces) return this._faces;
-    try {
-      const obj = JSON.parse(fs.readFileSync(this._facesFile(), 'utf8'));
-      this._faces = new Map(Object.entries(obj));
-    } catch {
-      this._faces = new Map();
-    }
-    return this._faces;
-  }
-
-  _loadClusterer() {
-    if (this._clusterer) return this._clusterer;
-    try {
-      this._clusterer = Clusterer.fromJSON(JSON.parse(fs.readFileSync(this._peopleFile(), 'utf8')));
-    } catch {
-      // No people file (or corrupt): rebuild from whatever faces we have so a
-      // library scanned by an older build still gets clustered on next open.
-      this._clusterer = this._rebuildClusterer();
-    }
-    return this._clusterer;
-  }
-
-  _rebuildClusterer() {
-    const faces = this._loadFaces();
-    const flat = [];
-    for (const [hash, rec] of faces) {
-      (rec.faces || []).forEach((f, i) => {
-        if (f.desc) flat.push({ hash, faceIdx: i, score: f.score || 0, desc: f.desc });
-      });
-    }
-    const c = Clusterer.rebuild(flat);
-    // rebuild() assigns fresh ids (in score order), so the records' stale
-    // person ids no longer match. Re-stamp each face to its nearest rebuilt
-    // centroid and persist the corrected ids.
-    for (const [, rec] of faces) {
-      for (const f of rec.faces || []) {
-        if (f.desc) f.person = c.nearest(f.desc);
-      }
-    }
-    if (faces.size) this._dirtyFaces = true;
-    return c;
-  }
-
   _scheduleSave() {
     if (this._saveTimer) return;
-    this._saveTimer = setTimeout(() => {
-      this._saveTimer = null;
-      this._flush().catch(() => {});
-    }, 4000);
+    this._saveTimer = setTimeout(() => { this._saveTimer = null; this._flush().catch(() => {}); }, 4000);
     if (this._saveTimer.unref) this._saveTimer.unref();
   }
 
   async _flush() {
-    if (this._saveTimer) {
-      clearTimeout(this._saveTimer);
-      this._saveTimer = null;
-    }
-    const dir = path.join(this.getRoot(), THUMB_DIR);
+    if (this._saveTimer) { clearTimeout(this._saveTimer); this._saveTimer = null; }
     try {
-      await fsp.mkdir(dir, { recursive: true });
-      if (this._dirtyFaces && this._faces) {
-        this._dirtyFaces = false;
-        await writeJsonAtomic(this._facesFile(), Object.fromEntries(this._faces));
+      await fsp.mkdir(this._file(''), { recursive: true });
+      if (this._dirtyItems && this._items) {
+        this._dirtyItems = false;
+        const items = {};
+        for (const [hash, rec] of this._items) {
+          items[hash] = { faces: rec.faces.map((f) => ({ box: f.box, score: f.score, person: f.person, e: f.emb ? quant(f.emb) : null })) };
+        }
+        await writeJsonAtomic(this._file(FACES_FILE), { engine: ENGINE, items });
       }
       if (this._dirtyPeople && this._clusterer) {
         this._dirtyPeople = false;
-        await writeJsonAtomic(this._peopleFile(), this._clusterer.toJSON());
+        await writeJsonAtomic(this._file(PEOPLE_FILE), this._clusterer.toJSON());
       }
       if (this._dirtyNames && this._names) {
         this._dirtyNames = false;
-        await writeJsonAtomic(this._namesFile(), Object.fromEntries(this._names));
+        await writeJsonAtomic(this._file(NAMES_FILE), Object.fromEntries(this._names));
       }
     } catch {
-      // Best-effort; the next change reschedules a save.
-      this._dirtyFaces = this._dirtyFaces || (this._faces && true);
+      this._dirtyItems = this._dirtyItems || (this._items && true);
     }
   }
 
   // ---- background scan -----------------------------------------------------
 
   /**
-   * Detect + cluster faces for every image item that hasn't been processed
-   * yet. Mirrors Thumbnailer.warmUp: limited concurrency, resumable (already-
-   * processed hashes are skipped), and it backs off while the gallery is
-   * actively rendering so it never competes with on-screen thumbnails.
+   * Detect + embed + cluster faces for every image not yet processed. Resumable
+   * (skips done hashes), yields while the gallery is active, and paces itself to
+   * the configured CPU budget. Re-clusters periodically and once at the end.
    */
   async warmUp(items) {
     if (!this._enabled) return;
     this._warmupAbort = false;
-    const faces = this._loadFaces();
+    const map = this._loadItems();
     this._loadClusterer();
+    this._loadNames();
+    const pending = items.filter((m) => m.type !== 'video' && !map.has(m.hash));
+    if (!pending.length) return;
+    const pace = this._pace();
     const root = this.getRoot();
-    const pending = items.filter((m) => m.type !== 'video' && !faces.has(m.hash));
 
     let i = 0;
     const worker = async () => {
-      while (i < pending.length && !this._warmupAbort) {
-        // Yield to the user: while the gallery is actively requesting thumbs,
-        // pause so detection doesn't steal cores from on-screen rendering.
-        while (!this._warmupAbort && this.thumbnailer.recentlyActive(1500)) {
-          await sleep(400);
-        }
+      while (!this._warmupAbort) {
+        // Grab our index synchronously — `i` can change across the awaits below
+        // when several workers run, so we must claim it before yielding.
+        const idx = i++;
+        if (idx >= pending.length) return;
+        const m = pending[idx];
+        while (!this._warmupAbort && this.thumbnailer.recentlyActive(1500)) await sleep(400);
         if (this._warmupAbort) return;
-        const m = pending[i++];
-        if (faces.has(m.hash)) continue; // filled in by another worker meanwhile
+        if (map.has(m.hash)) continue;
+        const t0 = Date.now();
         try {
           await this._process(m, root);
-        } catch {
-          // A single bad file must not halt the whole scan.
-        }
+        } catch { /* one bad file must not halt the scan */ }
+        // Duty-cycle pacing: rest in proportion to how long the work took.
+        const duty = this._pace().duty;
+        if (duty < 1) await sleep(Math.min(5000, (Date.now() - t0) * (1 / duty - 1)));
       }
     };
-
-    await Promise.all(Array.from({ length: POOL_SIZE }, worker));
+    await Promise.all(Array.from({ length: pace.workers }, worker));
+    if (!this._warmupAbort) this._recompute();
     await this._flush();
   }
 
-  /** Detect + record + cluster the faces for one media item. */
   async _process(m, root) {
     const abs = path.join(root, m.path);
-    // Guarantee the 512px thumbnail (reuses sharp + the HEIC worker pool) and
-    // detect on it — cheap, and the box coords land in the crop's own space.
-    const thumbPath = await this.thumbnailer.thumb(m.hash, abs, m.type, DETECT_THUMB);
-    if (!thumbPath) {
-      // Couldn't render a thumbnail (e.g. a decode failure). Don't mark as
-      // processed, so a later pass can retry once the thumbnail exists.
-      return;
-    }
-    const detected = await this._detect(thumbPath);
+    const fd = await this.thumbnailer.faceInput(m.hash, abs, m.type);
+    if (!fd) return; // couldn't render input — leave unprocessed so a later pass retries
+    const detected = await this._detect(fd);
     const clusterer = this._loadClusterer();
-    const rec = { faces: detected.map((f) => ({ box: f.box, score: f.score, desc: f.desc, person: null })) };
+    const rec = {
+      faces: detected.map((f) => ({ box: f.box, score: f.score, person: null, emb: f.desc && Float32Array.from(f.desc) })),
+    };
     rec.faces.forEach((f, idx) => {
-      f.person = clusterer.add(f.desc, { hash: m.hash, faceIdx: idx, score: f.score });
+      if (f.emb) f.person = clusterer.add(f.emb, { hash: m.hash, faceIdx: idx, score: f.score });
     });
-    this._loadFaces().set(m.hash, rec);
-    this._dirtyFaces = true;
-    if (detected.length) this._dirtyPeople = true;
+    this._loadItems().set(m.hash, rec);
+    this._dirtyItems = true;
+    if (detected.length) {
+      this._dirtyPeople = true;
+      this._sinceRecluster += detected.length;
+      if (this._sinceRecluster >= RECLUSTER_EVERY) this._recompute();
+    }
     this._scheduleSave();
+  }
+
+  /** Re-cluster from scratch over all cached embeddings and re-stamp person ids. */
+  _recompute() {
+    const flat = [];
+    for (const [hash, rec] of this._loadItems()) {
+      rec.faces.forEach((f, i) => { if (f.emb) flat.push({ hash, faceIdx: i, score: f.score, emb: f.emb }); });
+    }
+    if (!flat.length) return;
+    const c = Clusterer.rebuild(flat);
+    // Stamp each face with the cluster it landed in.
+    for (const [, rec] of this._loadItems()) for (const f of rec.faces) f.person = null;
+    for (const cl of c.clusters) {
+      for (const mem of cl.members) {
+        const rec = this._loadItems().get(mem.hash);
+        if (rec && rec.faces[mem.faceIdx]) rec.faces[mem.faceIdx].person = cl.id;
+      }
+    }
+    this._clusterer = c;
+    this._dirtyItems = true;
+    this._dirtyPeople = true;
+    this._sinceRecluster = 0;
   }
 
   // ---- worker pool ---------------------------------------------------------
 
-  _detect(thumbPath) {
-    return new Promise((resolve) => {
-      this._queue.push({ thumbPath, resolve });
-      this._pump();
-    });
+  _detect(imgPath) {
+    return new Promise((resolve) => { this._queue.push({ imgPath, resolve }); this._pump(); });
   }
 
   _pump() {
@@ -322,21 +276,24 @@ class FaceStore {
       const jobId = this._nextJob++;
       const timer = setTimeout(() => this._killSlot(slot), WORKER_TIMEOUT_MS);
       this._jobs.set(jobId, { slot, resolve: item.resolve, timer });
-      slot.worker.postMessage({ id: jobId, thumbPath: item.thumbPath });
+      slot.worker.postMessage({ id: jobId, imgPath: item.imgPath });
     }
   }
 
   _idleSlot() {
     const idle = this._pool.find((s) => !s.busy);
     if (idle) return idle;
-    if (this._pool.length >= POOL_SIZE) return null;
-    const slot = { worker: new Worker(FACE_WORKER), busy: false };
+    if (this._pool.length >= this._pace().workers) return null;
+    const workerData = {
+      detPath: path.join(MODELS_DIR, DET_FILE),
+      recPath: path.join(MODELS_DIR, REC_FILE),
+      intraOp: this._pace().intraOp,
+    };
+    const slot = { worker: new Worker(path.join(__dirname, 'face-worker.js'), { workerData }), busy: false };
     slot.worker.on('message', (msg) => this._settle(slot, msg));
     slot.worker.on('error', () => this._killSlot(slot));
-    slot.worker.on('exit', () => {
-      if (this._pool.includes(slot)) this._killSlot(slot);
-    });
-    slot.worker.unref(); // never keep the process alive for a background scan
+    slot.worker.on('exit', () => { if (this._pool.includes(slot)) this._killSlot(slot); });
+    slot.worker.unref();
     this._pool.push(slot);
     return slot;
   }
@@ -351,156 +308,171 @@ class FaceStore {
     this._pump();
   }
 
-  /** Tear down a wedged/crashed worker; its in-flight job resolves as "no faces". */
   _killSlot(slot) {
     const i = this._pool.indexOf(slot);
     if (i >= 0) this._pool.splice(i, 1);
     slot.worker.terminate().catch(() => {});
     for (const [id, job] of this._jobs) {
-      if (job.slot === slot) {
-        clearTimeout(job.timer);
-        this._jobs.delete(id);
-        job.resolve([]);
-      }
+      if (job.slot === slot) { clearTimeout(job.timer); this._jobs.delete(id); job.resolve([]); }
     }
     this._pump();
   }
 
-  cancelWarmUp() {
-    this._warmupAbort = true;
-  }
+  cancelWarmUp() { this._warmupAbort = true; }
 
   async dispose() {
     this._warmupAbort = true;
-    for (const [, job] of this._jobs) {
-      clearTimeout(job.timer);
-      job.resolve([]);
-    }
+    for (const [, job] of this._jobs) { clearTimeout(job.timer); job.resolve([]); }
     this._jobs.clear();
     const pool = this._pool.splice(0);
     await Promise.all(pool.map((s) => s.worker.terminate().catch(() => {})));
     await this._flush();
   }
 
-  // ---- queries (for the dashboard API) -------------------------------------
+  // ---- queries -------------------------------------------------------------
+
+  _clusterNames() {
+    const map = new Map();
+    const items = this._loadItems();
+    for (const [key, name] of this._loadNames()) {
+      const { hash, idx } = parseAnchor(key);
+      const rec = items.get(hash);
+      const person = rec && rec.faces && rec.faces[idx] && rec.faces[idx].person;
+      if (person != null && !map.has(person)) map.set(person, name);
+    }
+    return map;
+  }
 
   /**
-   * The most common faces: clusters ranked by photo count, each with a stable
-   * id, a representative face for its avatar, and a name if one was set.
-   * `limit` caps the row; `total` lets the UI show a "see all" affordance.
-   * With `q`, results are instead the named people whose name matches the
-   * query (any size) — that's how a typed name like "Valeria" finds a person.
+   * Most common faces (or, with `q`, named people whose name matches). Each
+   * carries a stable id, photo count, and name if set.
    */
-  people({ limit = 12, minSize = MIN_PERSON_SIZE, q = '' } = {}) {
+  people({ limit = 12, minSize = 2, q = '' } = {}) {
     if (!this._enabled) return { people: [], total: 0 };
     const names = this._clusterNames();
     const query = String(q || '').trim().toLowerCase();
-    // A name search should surface a named person even if they appear in only
-    // one photo, so drop the min-size floor when querying.
     let ranked = this._loadClusterer().ranked(query ? 1 : minSize).filter((c) => c.rep);
-    if (query) {
-      ranked = ranked.filter((c) => {
-        const n = names.get(c.id);
-        return n && n.toLowerCase().includes(query);
-      });
-    }
+    if (query) ranked = ranked.filter((c) => { const n = names.get(c.id); return n && n.toLowerCase().includes(query); });
     const total = ranked.length;
     const people = ranked.slice(0, limit).map((c) => ({ id: c.id, count: c.count, name: names.get(c.id) || null }));
     return { people, total };
   }
 
-  /** The set of photo hashes that contain a given person (cluster id). */
   hashesForPerson(id) {
     const out = new Set();
     if (!this._enabled) return out;
     const pid = Number(id);
-    for (const [hash, rec] of this._loadFaces()) {
-      if ((rec.faces || []).some((f) => f.person === pid)) out.add(hash);
+    for (const [hash, rec] of this._loadItems()) {
+      if (rec.faces.some((f) => f.person === pid)) out.add(hash);
     }
     return out;
   }
 
   /**
-   * Absolute path to a cached square avatar crop for a person, generated on
-   * first request from the representative face's 512px thumbnail. Content-
-   * addressed by the rep face (hash+index) so avatars survive re-clustering.
-   * Returns null if the person/thumbnail can't be resolved.
+   * Cached square avatar crop for a person, cropped from the representative
+   * face's full-frame detection derivative. Content-addressed by the rep face,
+   * so it survives re-clustering. Null if it can't be resolved.
    */
   async avatar(id) {
     if (!this._enabled || !sharp) return null;
     const cluster = this._loadClusterer().clusters.find((c) => c.id === Number(id));
     if (!cluster || !cluster.rep) return null;
     const { hash, faceIdx } = cluster.rep;
-    const rec = this._loadFaces().get(hash);
+    const rec = this._loadItems().get(hash);
     const face = rec && rec.faces && rec.faces[faceIdx];
     if (!face) return null;
 
-    const dir = path.join(this.getRoot(), THUMB_DIR, FACE_CROP_DIR);
+    const dir = this._file(FACE_CROP_DIR);
     const out = path.join(dir, `${hash}-${faceIdx}.webp`);
     if (fs.existsSync(out)) return out;
-
-    const thumbAbs = path.join(this.getRoot(), THUMB_DIR, `${hash}-t${DETECT_THUMB}.webp`);
-    if (!fs.existsSync(thumbAbs)) return null;
+    const fd = path.join(this._file(''), `${hash}-fd.webp`);
+    if (!fs.existsSync(fd)) return null;
     try {
-      const meta = await sharp(thumbAbs).metadata();
+      const meta = await sharp(fd).metadata();
       const crop = expandBox(face.box, AVATAR_MARGIN, meta.width, meta.height);
       await fsp.mkdir(dir, { recursive: true });
-      await sharp(thumbAbs)
-        .extract({ left: crop.x, top: crop.y, width: crop.w, height: crop.h })
-        .resize(AVATAR_SIZE, AVATAR_SIZE, { fit: 'cover' })
-        .webp({ quality: 80 })
-        .toFile(out);
+      await sharp(fd).extract({ left: crop.x, top: crop.y, width: crop.w, height: crop.h })
+        .resize(AVATAR_SIZE, AVATAR_SIZE, { fit: 'cover' }).webp({ quality: 82 }).toFile(out);
       return out;
     } catch {
       return null;
     }
   }
 
-  /** Drop a deleted photo's faces and its avatar crops. */
+  // ---- names ---------------------------------------------------------------
+
+  setName(clusterId, rawName) {
+    if (!this._enabled) return { ok: false };
+    const id = Number(clusterId);
+    const cluster = this._loadClusterer().clusters.find((c) => c.id === id);
+    if (!cluster) return { ok: false };
+    const names = this._loadNames();
+    const items = this._loadItems();
+    const name = String(rawName || '').trim().slice(0, MAX_NAME_LEN);
+
+    let anchorKey = null;
+    for (const [key] of names) {
+      const { hash, idx } = parseAnchor(key);
+      const rec = items.get(hash);
+      const person = rec && rec.faces && rec.faces[idx] && rec.faces[idx].person;
+      if (person === id) { anchorKey = key; break; }
+    }
+    if (!anchorKey) {
+      if (!cluster.rep) return { ok: false };
+      anchorKey = `${cluster.rep.hash}:${cluster.rep.faceIdx}`;
+    }
+    if (name) names.set(anchorKey, name);
+    else names.delete(anchorKey);
+    this._dirtyNames = true;
+    this._scheduleSave();
+    return { ok: true, name: name || null };
+  }
+
+  // ---- deletion ------------------------------------------------------------
+
   async forget(hash) {
     if (!this._enabled) return;
-    const faces = this._loadFaces();
-    const rec = faces.get(hash);
+    const items = this._loadItems();
+    const rec = items.get(hash);
     if (!rec) return;
-    faces.delete(hash);
-    this._dirtyFaces = true;
-    // Drop any name anchor that pointed at a face in this (now-gone) photo.
+    items.delete(hash);
+    this._dirtyItems = true;
     const names = this._loadNames();
     for (const key of [...names.keys()]) {
-      if (parseAnchor(key).hash === hash) {
-        names.delete(key);
-        this._dirtyNames = true;
-      }
+      if (parseAnchor(key).hash === hash) { names.delete(key); this._dirtyNames = true; }
     }
-    // Remove any avatar crops that came from this photo.
-    const dir = path.join(this.getRoot(), THUMB_DIR, FACE_CROP_DIR);
-    const n = (rec.faces || []).length;
-    for (let i = 0; i < n; i++) {
-      fsp.unlink(path.join(dir, `${hash}-${i}.webp`)).catch(() => {});
-    }
-    // Cluster centroids/counts are now slightly stale; they'll be corrected on
-    // the next rebuild. Cheap correctness for a rare op: rebuild now.
-    this._clusterer = this._rebuildClusterer();
-    this._dirtyPeople = true;
+    const dir = this._file(FACE_CROP_DIR);
+    for (let i = 0; i < rec.faces.length; i++) fsp.unlink(path.join(dir, `${hash}-${i}.webp`)).catch(() => {});
+    this._recompute();
     this._scheduleSave();
   }
 }
 
-// Grow a detection box by `margin` on every side, clamped to the image, so the
-// avatar shows the whole head with a little breathing room rather than a tight
-// crop of just the face.
+// int8-quantize an L2-normalized embedding to base64 (roughly 4x smaller on
+// disk than JSON floats, negligible accuracy loss after re-normalizing).
+function quant(emb) {
+  const q = Buffer.alloc(emb.length);
+  for (let i = 0; i < emb.length; i++) {
+    let v = Math.round(emb[i] * QUANT);
+    if (v > 127) v = 127; else if (v < -127) v = -127;
+    q[i] = v & 0xff;
+  }
+  return q.toString('base64');
+}
+function dequant(b64) {
+  const buf = Buffer.from(b64, 'base64');
+  const v = new Float32Array(buf.length);
+  for (let i = 0; i < buf.length; i++) { const s = buf[i] << 24 >> 24; v[i] = s / QUANT; }
+  return normalize(v); // renormalize so cosine math stays exact
+}
+
 function expandBox([x, y, w, h], margin, imgW, imgH) {
-  const dx = Math.round(w * margin);
-  const dy = Math.round(h * margin);
-  const left = Math.max(0, x - dx);
-  const top = Math.max(0, y - dy);
-  const right = Math.min(imgW, x + w + dx);
-  const bottom = Math.min(imgH, y + h + dy);
+  const dx = Math.round(w * margin), dy = Math.round(h * margin);
+  const left = Math.max(0, x - dx), top = Math.max(0, y - dy);
+  const right = Math.min(imgW, x + w + dx), bottom = Math.min(imgH, y + h + dy);
   return { x: left, y: top, w: Math.max(1, right - left), h: Math.max(1, bottom - top) };
 }
 
-// Split a name anchor key ("<hash>:<faceIdx>") back into its parts. The hash is
-// hex (no colons), so the last colon separates the index.
 function parseAnchor(key) {
   const i = key.lastIndexOf(':');
   return { hash: key.slice(0, i), idx: Number(key.slice(i + 1)) };
@@ -512,8 +484,6 @@ async function writeJsonAtomic(file, obj) {
   await fsp.rename(tmp, file);
 }
 
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
-}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-module.exports = { FaceStore };
+module.exports = { FaceStore, ENGINE, PACES };

@@ -220,6 +220,21 @@
         <p class="muted small">PhotoSync Server <span id="appVersion"></span></p>
       </div>
 
+      <!-- Face search -->
+      <div id="faceCard" class="card hidden">
+        <h2>Face search</h2>
+        <p class="muted small">Faces are detected and grouped on this PC so you can search photos by person. Nothing leaves your computer.</p>
+        <label class="field">
+          <span>Background processing speed</span>
+          <select id="facePace" class="acct-select">
+            <option value="gentle">Gentle — barely uses the PC (slowest)</option>
+            <option value="balanced">Balanced</option>
+            <option value="faster">Faster — uses more CPU</option>
+          </select>
+        </label>
+        <p class="muted small">Faces are processed quietly in the background and it pauses while you browse. The first run over a large library can take a while; it only ever processes each photo once.</p>
+      </div>
+
       <!-- Activity -->
       <div class="card">
         <h2>Recent activity</h2>
