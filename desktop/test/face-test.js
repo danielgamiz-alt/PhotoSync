@@ -16,6 +16,7 @@ const { Storage } = require('../../server/src/storage');
 const { Thumbnailer } = require('../src/gallery-store');
 const { startControlServer } = require('../src/control-server');
 const { Clusterer, distance } = require('../src/face-cluster');
+const { FaceStore } = require('../src/face-store');
 
 const PORT = 8544;
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -70,8 +71,52 @@ function clusterTests() {
   check('distance: identical vectors are 0', distance(vec(1), vec(1)) === 0);
 }
 
+// Exercise the REAL FaceStore name logic (anchored to a stable face, so names
+// survive re-clustering) against a hand-seeded faces.json + people.json.
+function nameStoreTests() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'psn-'));
+  const thumbs = path.join(dir, '.thumbs');
+  fs.mkdirSync(thumbs, { recursive: true });
+  const descA = new Array(128).fill(0.1);
+  const descB = new Array(128).fill(5.0);
+  fs.writeFileSync(path.join(thumbs, 'faces.json'), JSON.stringify({
+    hashA: { faces: [{ box: [0, 0, 10, 10], score: 0.9, desc: descA, person: 1 }] },
+    hashB: { faces: [{ box: [0, 0, 10, 10], score: 0.8, desc: descB, person: 2 }] },
+  }));
+  fs.writeFileSync(path.join(thumbs, 'people.json'), JSON.stringify({
+    version: 1, nextId: 3, threshold: 0.5, clusters: [
+      { id: 1, count: 3, centroid: descA, rep: { hash: 'hashA', faceIdx: 0, score: 0.9 } },
+      { id: 2, count: 2, centroid: descB, rep: { hash: 'hashB', faceIdx: 0, score: 0.8 } },
+    ],
+  }));
+
+  const store = new FaceStore(() => dir, { recentlyActive: () => false });
+  check('facestore: deps available in test env', store.available === true);
+  if (!store.available) return;
+
+  store.setName(1, 'Valeria');
+  check('facestore: name shows on the person', (store.people({}).people.find((p) => p.id === 1) || {}).name === 'Valeria');
+  check('facestore: q finds the named person', store.people({ q: 'val' }).people.length === 1);
+  check('facestore: q is case-insensitive substring', store.people({ q: 'ALER' }).people[0].id === 1);
+  check('facestore: unrelated query finds nothing', store.people({ q: 'zzz' }).people.length === 0);
+
+  // The name must survive a full re-cluster (ids get reassigned).
+  store._clusterer = store._rebuildClusterer();
+  const afterRebuild = store.people({ q: 'valeria' }).people;
+  check('facestore: name survives re-clustering', afterRebuild.length === 1 && afterRebuild[0].name === 'Valeria');
+
+  // Renaming updates in place (no duplicate anchors).
+  store.setName(afterRebuild[0].id, 'Val');
+  check('facestore: rename updates in place', store._loadNames().size === 1 && store.people({ q: 'val' }).people.length === 1);
+
+  // Clearing the name removes it.
+  store.setName(store.people({ q: 'val' }).people[0].id, '');
+  check('facestore: clearing a name removes it', store._loadNames().size === 0);
+}
+
 async function main() {
   clusterTests();
+  nameStoreTests();
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'psf-'));
   const storage = new Storage(dir);
@@ -88,12 +133,19 @@ async function main() {
   const avatarFile = path.join(dir, 'avatar.webp');
   fs.writeFileSync(avatarFile, PNG_1x1); // bytes don't matter for the route test
 
-  // Fake face store: person 1 is in h1 only; person 2 has no avatar.
+  // Fake face store: person 1 (named "Valeria") is in h1 only; person 2 unnamed.
   const fakeFaceStore = {
     available: true,
-    people: ({ limit = 12 } = {}) => ({ people: [{ id: 1, count: 5 }, { id: 2, count: 2 }].slice(0, limit), total: 2 }),
+    people: ({ limit = 12, q = '' } = {}) => {
+      let list = [{ id: 1, count: 5, name: 'Valeria' }, { id: 2, count: 2, name: null }];
+      if (q) list = list.filter((p) => p.name && p.name.toLowerCase().includes(q.toLowerCase()));
+      return { people: list.slice(0, limit), total: list.length };
+    },
     hashesForPerson: (id) => new Set(Number(id) === 1 ? [h1] : []),
     avatar: async (id) => (Number(id) === 1 ? avatarFile : null),
+    setName: (person, name) => (Number(person) === 1 || Number(person) === 2
+      ? { ok: true, name: (name || '').trim() || null }
+      : { ok: false }),
   };
 
   const deps = {
@@ -111,9 +163,26 @@ async function main() {
   try {
     const people = await fetch(`${BASE}/api/people`).then((r) => r.json());
     check('api/people: available + 2 people', people.available === true && people.people.length === 2 && people.total === 2);
+    check('api/people: includes names', people.people[0].name === 'Valeria');
 
     const limited = await fetch(`${BASE}/api/people?limit=1`).then((r) => r.json());
     check('api/people: limit honoured', limited.people.length === 1);
+
+    const byName = await fetch(`${BASE}/api/people?q=vale`).then((r) => r.json());
+    check('api/people?q: name search matches', byName.people.length === 1 && byName.people[0].id === 1);
+    const byNameNone = await fetch(`${BASE}/api/people?q=nobody`).then((r) => r.json());
+    check('api/people?q: no match returns empty', byNameNone.people.length === 0);
+
+    const named = await fetch(`${BASE}/api/people/name`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ person: 1, name: 'Valeria' }),
+    }).then((r) => r.json());
+    check('api/people/name: names a person', named.ok === true && named.name === 'Valeria');
+
+    const badName = await fetch(`${BASE}/api/people/name`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: 'x' }),
+    });
+    check('api/people/name: 400 without person', badName.status === 400);
 
     const av = await fetch(`${BASE}/media/face?person=1`);
     check('media/face: 200 for a person with an avatar', av.status === 200);
@@ -142,6 +211,10 @@ async function main() {
     check('api/people: available:false when deps missing', people.available === false && people.people.length === 0);
     const face = await fetch(`http://127.0.0.1:${PORT + 1}/media/face?person=1`);
     check('media/face: 404 when unavailable', face.status === 404);
+    const name = await fetch(`http://127.0.0.1:${PORT + 1}/api/people/name`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ person: 1, name: 'x' }),
+    });
+    check('api/people/name: 404 when unavailable', name.status === 404);
   } finally {
     server2.close();
   }

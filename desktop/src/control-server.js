@@ -115,8 +115,22 @@ async function route(req, res, deps) {
       return sendJson(res, 200, { available: false, people: [], total: 0 });
     }
     const limit = parseInt(url.searchParams.get('limit') || '12', 10) || 12;
-    const { people, total } = deps.faceStore.people({ limit });
+    // q=<text> → named people matching the text (how a typed name finds a
+    // person); omitted → the most common faces by photo count.
+    const q = url.searchParams.get('q') || '';
+    const { people, total } = deps.faceStore.people({ limit, q });
     return sendJson(res, 200, { available: true, people, total });
+  }
+
+  // Name (or, with an empty name, un-name) a person so they're searchable by
+  // name and labelled in the gallery.
+  if (p === '/api/people/name' && req.method === 'POST') {
+    if (!deps.faceStore || !deps.faceStore.available) return sendJson(res, 404, { error: 'unavailable' });
+    const body = await readJson(req);
+    if (body.person === undefined || body.person === null) throw httpError(400, 'person required');
+    const result = deps.faceStore.setName(body.person, typeof body.name === 'string' ? body.name : '');
+    if (!result.ok) throw httpError(404, 'person not found');
+    return sendJson(res, 200, result);
   }
 
   // A person's avatar crop (square WebP), generated on first request.

@@ -172,21 +172,27 @@
   };
 
   // ---- face search ---------------------------------------------------------
-  // The search bar drops down a row of the most common faces (clusters the
-  // server found). Picking one filters the grid to photos of that person; the
-  // whole feature stays hidden unless the server reports faces are available.
+  // The search bar filters the most common faces the server found. Typing a
+  // name narrows to people you've named; picking a face filters the grid to
+  // that person — and lets you give them a name. The whole feature stays hidden
+  // unless the server reports faces are available.
   const DEFAULT_FACE_LIMIT = 12;
-  let peopleTotal = 0; // people with >= the server's min photo count
+  let peopleTotal = 0; // people matching the current view (all, or a name query)
   let lastPeopleFetch = 0;
   let panelExpanded = false; // "See all" toggled
+  let lastRendered = []; // people currently shown in the row (for Enter / lookup)
+  let panelReq = 0; // monotonic token so out-of-order fetches can't render stale rows
 
-  async function fetchPeople(limit) {
+  async function fetchPeople(limit, q) {
     try {
-      return await fetch(`/api/people?limit=${limit}`).then((r) => r.json());
+      const qs = `limit=${limit}` + (q ? `&q=${encodeURIComponent(q)}` : '');
+      return await fetch(`/api/people?${qs}`).then((r) => r.json());
     } catch {
       return { available: false, people: [], total: 0 };
     }
   }
+
+  const searchQuery = () => $('searchInput').value.trim();
 
   // Keep the search bar's visibility in sync with what the server has found so
   // far (the background scan discovers people over time). Throttled — this is
@@ -196,56 +202,67 @@
     if (!force && now - lastPeopleFetch < 10000) return;
     lastPeopleFetch = now;
     const data = await fetchPeople(DEFAULT_FACE_LIMIT);
-    peopleTotal = data.total || 0;
     const show = data.available && data.people.length > 0;
     $('searchWrap').classList.toggle('hidden', !show);
     if (!show) closeFacePanel();
-    else if (!$('facePanel').classList.contains('hidden')) renderFaceRow(data.people);
+    else if (!$('facePanel').classList.contains('hidden')) loadPanel(); // token-guarded
   }
 
+  const nameLabel = (p) =>
+    p.name ? escapeHtml(p.name) : `${p.count} photo${p.count === 1 ? '' : 's'}`;
+
   function renderFaceRow(list) {
+    lastRendered = list;
     const row = $('faceRow');
     row.innerHTML = list
       .map(
-        (p) => `<button class="face-chip" data-person="${p.id}" title="${p.count} photo${p.count === 1 ? '' : 's'}">
+        (p) => `<button class="face-chip" data-person="${p.id}" title="${escapeHtml(p.name || '')}">
           <img src="/media/face?person=${p.id}" alt="" loading="lazy" />
-          <span class="face-chip-count">${p.count}</span>
+          <span class="face-chip-label${p.name ? ' named' : ''}">${nameLabel(p)}</span>
         </button>`
       )
       .join('');
-    // "See all" appears only when more people exist than the row shows.
-    $('faceSeeAll').classList.toggle('hidden', panelExpanded || peopleTotal <= list.length);
+    const querying = !!searchQuery();
+    $('faceNoMatch').classList.toggle('hidden', !(querying && list.length === 0));
+    // "See all" only makes sense in the unfiltered view with more to show.
+    $('faceSeeAll').classList.toggle('hidden', querying || panelExpanded || peopleTotal <= list.length);
+    $('facePanelHead').textContent = querying ? 'Matching people' : 'People';
   }
 
-  async function openFacePanel() {
-    const panel = $('facePanel');
-    panel.classList.remove('hidden');
-    $('searchBar').setAttribute('aria-expanded', 'true');
-    panelExpanded = false;
-    // Fetch fresh on open so newly-found people show up.
-    const data = await fetchPeople(DEFAULT_FACE_LIMIT);
+  // Load the panel for the current search box contents (empty → common faces).
+  // Token-guarded: if a newer load started while this fetch was in flight, drop
+  // this (now-stale) result so fast typing can't leave the wrong row showing.
+  async function loadPanel(limit) {
+    const my = ++panelReq;
+    const q = searchQuery();
+    const data = await fetchPeople(limit || DEFAULT_FACE_LIMIT, q);
+    if (my !== panelReq) return;
     peopleTotal = data.total || 0;
     renderFaceRow(data.people);
   }
 
-  function closeFacePanel() {
-    $('facePanel').classList.add('hidden');
-    $('searchBar').setAttribute('aria-expanded', 'false');
+  function openFacePanel() {
+    $('facePanel').classList.remove('hidden');
+    panelExpanded = false;
+    $('facePanel').classList.remove('expanded');
+    loadPanel();
   }
 
-  function toggleFacePanel() {
-    if ($('facePanel').classList.contains('hidden')) openFacePanel();
-    else closeFacePanel();
+  function closeFacePanel() {
+    $('facePanel').classList.add('hidden');
   }
 
   function selectPerson(p) {
     currentPerson = p;
     closeFacePanel();
     selected.clear();
-    // Show the active-filter chip with this person's avatar.
+    // Show the active-filter chip with this person's avatar + name field.
     $('faceFilter').classList.remove('hidden');
     $('faceFilterAvatar').src = `/media/face?person=${p.id}`;
+    $('personNameInput').value = p.name || '';
+    $('personNameHint').textContent = '';
     $('searchBar').classList.add('active');
+    $('searchInput').value = '';
     renderedSig = ''; // force a re-render for the filtered set
     loadMedia();
   }
@@ -260,23 +277,63 @@
     loadMedia();
   }
 
-  $('searchBar').onclick = toggleFacePanel;
+  async function savePersonName() {
+    if (!currentPerson) return;
+    const name = $('personNameInput').value.trim();
+    $('personNameHint').textContent = 'Saving…';
+    try {
+      const r = await fetch('/api/people/name', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ person: currentPerson.id, name }),
+      }).then((res) => res.json());
+      currentPerson.name = r.name || null;
+      $('personNameHint').textContent = r.name ? 'Saved ✓' : 'Name cleared';
+      lastPeopleFetch = 0; // let the next poll refresh labels
+    } catch {
+      $('personNameHint').textContent = "Couldn't save";
+    }
+  }
+
+  // Open + live-filter as the user types; debounced so we don't spam the server.
+  let searchDebounce = null;
+  $('searchInput').addEventListener('focus', () => {
+    if ($('facePanel').classList.contains('hidden')) openFacePanel();
+  });
+  $('searchInput').addEventListener('input', () => {
+    if ($('facePanel').classList.contains('hidden')) $('facePanel').classList.remove('hidden');
+    panelExpanded = false;
+    clearTimeout(searchDebounce);
+    searchDebounce = setTimeout(() => loadPanel(searchQuery() ? 100 : DEFAULT_FACE_LIMIT), 180);
+  });
+  $('searchInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && lastRendered.length) {
+      e.preventDefault();
+      selectPerson(lastRendered[0]); // top match
+    } else if (e.key === 'Escape') {
+      closeFacePanel();
+      $('searchInput').blur();
+    }
+  });
+
   $('faceFilterClear').onclick = clearPerson;
+  $('personNameSave').onclick = savePersonName;
+  $('personNameInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); savePersonName(); }
+  });
 
   $('faceRow').onclick = (e) => {
     const chip = e.target.closest('.face-chip');
     if (!chip) return;
     const id = Number(chip.getAttribute('data-person'));
-    const count = Number(chip.querySelector('.face-chip-count').textContent) || 0;
-    selectPerson({ id, count });
+    const p = lastRendered.find((x) => x.id === id) || { id, count: 0, name: null };
+    selectPerson(p);
   };
 
   $('faceSeeAll').onclick = async () => {
     panelExpanded = true;
     $('facePanel').classList.add('expanded');
-    const data = await fetchPeople(200);
-    peopleTotal = data.total || 0;
-    renderFaceRow(data.people);
+    await loadPanel(200);
   };
 
   // Close the panel when clicking outside the search area.

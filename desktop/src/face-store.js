@@ -34,6 +34,12 @@ try {
 
 const FACES_FILE = 'faces.json'; // { <hash>: { faces: [{ box, score, desc, person }] } }
 const PEOPLE_FILE = 'people.json'; // serialised Clusterer
+// Person names, keyed by a stable content-addressed anchor face ("<hash>:<idx>")
+// rather than a cluster id — cluster ids get reassigned when clustering is
+// rebuilt (e.g. after a delete), but the anchor face is permanent, so the name
+// re-attaches to whichever cluster that face lands in. { "<hash>:<idx>": name }
+const NAMES_FILE = 'names.json';
+const MAX_NAME_LEN = 80;
 const FACE_CROP_DIR = 'faces'; // avatar crops live under .thumbs/faces/
 const DETECT_THUMB = 512; // detect on the 512px grid thumbnail (already cached)
 const AVATAR_SIZE = 128; // square avatar crop, in px
@@ -59,8 +65,10 @@ class FaceStore {
     this._enabled = depsAvailable() && sharp !== null;
     this._faces = null; // Map<hash, { faces:[...] }>, lazily loaded
     this._clusterer = null; // Clusterer, lazily loaded
+    this._names = null; // Map<"<hash>:<idx>", name>, lazily loaded
     this._dirtyFaces = false;
     this._dirtyPeople = false;
+    this._dirtyNames = false;
     this._saveTimer = null;
     this._warmupAbort = false;
     this._pool = []; // { worker, busy }
@@ -81,6 +89,78 @@ class FaceStore {
 
   _peopleFile() {
     return path.join(this.getRoot(), THUMB_DIR, PEOPLE_FILE);
+  }
+
+  _namesFile() {
+    return path.join(this.getRoot(), THUMB_DIR, NAMES_FILE);
+  }
+
+  _loadNames() {
+    if (this._names) return this._names;
+    try {
+      this._names = new Map(Object.entries(JSON.parse(fs.readFileSync(this._namesFile(), 'utf8'))));
+    } catch {
+      this._names = new Map();
+    }
+    return this._names;
+  }
+
+  /**
+   * Map of clusterId -> name, resolved from the anchor faces in names.json.
+   * Each anchor ("<hash>:<idx>") is looked up in faces.json to find the cluster
+   * that face currently belongs to, so names follow their person across
+   * re-clustering. Cheap to recompute (there are only as many entries as named
+   * people), so we don't cache it.
+   */
+  _clusterNames() {
+    const map = new Map();
+    const faces = this._loadFaces();
+    for (const [key, name] of this._loadNames()) {
+      const { hash, idx } = parseAnchor(key);
+      const rec = faces.get(hash);
+      const person = rec && rec.faces && rec.faces[idx] && rec.faces[idx].person;
+      if (person != null && !map.has(person)) map.set(person, name);
+    }
+    return map;
+  }
+
+  /**
+   * Give a person (cluster) a name, or clear it with an empty string. The name
+   * is anchored to a stable face so it survives re-clustering: we reuse the
+   * cluster's existing anchor if it already has one, otherwise anchor to its
+   * representative face. Returns { ok, name }.
+   */
+  setName(clusterId, rawName) {
+    if (!this._enabled) return { ok: false };
+    const id = Number(clusterId);
+    const cluster = this._loadClusterer().clusters.find((c) => c.id === id);
+    if (!cluster) return { ok: false };
+    const names = this._loadNames();
+    const faces = this._loadFaces();
+    const name = String(rawName || '').trim().slice(0, MAX_NAME_LEN);
+
+    // Reuse an existing anchor for this cluster if there is one, so renaming
+    // updates in place rather than piling up stale anchors.
+    let anchorKey = null;
+    for (const [key] of names) {
+      const { hash, idx } = parseAnchor(key);
+      const rec = faces.get(hash);
+      const person = rec && rec.faces && rec.faces[idx] && rec.faces[idx].person;
+      if (person === id) {
+        anchorKey = key;
+        break;
+      }
+    }
+    if (!anchorKey) {
+      if (!cluster.rep) return { ok: false };
+      anchorKey = `${cluster.rep.hash}:${cluster.rep.faceIdx}`;
+    }
+
+    if (name) names.set(anchorKey, name);
+    else names.delete(anchorKey);
+    this._dirtyNames = true;
+    this._scheduleSave();
+    return { ok: true, name: name || null };
   }
 
   _loadFaces() {
@@ -151,6 +231,10 @@ class FaceStore {
       if (this._dirtyPeople && this._clusterer) {
         this._dirtyPeople = false;
         await writeJsonAtomic(this._peopleFile(), this._clusterer.toJSON());
+      }
+      if (this._dirtyNames && this._names) {
+        this._dirtyNames = false;
+        await writeJsonAtomic(this._namesFile(), Object.fromEntries(this._names));
       }
     } catch {
       // Best-effort; the next change reschedules a save.
@@ -302,14 +386,26 @@ class FaceStore {
 
   /**
    * The most common faces: clusters ranked by photo count, each with a stable
-   * id and a representative face reference for its avatar. `limit` caps the
-   * row; total lets the UI show a "see all" affordance.
+   * id, a representative face for its avatar, and a name if one was set.
+   * `limit` caps the row; `total` lets the UI show a "see all" affordance.
+   * With `q`, results are instead the named people whose name matches the
+   * query (any size) — that's how a typed name like "Valeria" finds a person.
    */
-  people({ limit = 12, minSize = MIN_PERSON_SIZE } = {}) {
+  people({ limit = 12, minSize = MIN_PERSON_SIZE, q = '' } = {}) {
     if (!this._enabled) return { people: [], total: 0 };
-    const ranked = this._loadClusterer().ranked(minSize).filter((c) => c.rep);
+    const names = this._clusterNames();
+    const query = String(q || '').trim().toLowerCase();
+    // A name search should surface a named person even if they appear in only
+    // one photo, so drop the min-size floor when querying.
+    let ranked = this._loadClusterer().ranked(query ? 1 : minSize).filter((c) => c.rep);
+    if (query) {
+      ranked = ranked.filter((c) => {
+        const n = names.get(c.id);
+        return n && n.toLowerCase().includes(query);
+      });
+    }
     const total = ranked.length;
-    const people = ranked.slice(0, limit).map((c) => ({ id: c.id, count: c.count }));
+    const people = ranked.slice(0, limit).map((c) => ({ id: c.id, count: c.count, name: names.get(c.id) || null }));
     return { people, total };
   }
 
@@ -368,6 +464,14 @@ class FaceStore {
     if (!rec) return;
     faces.delete(hash);
     this._dirtyFaces = true;
+    // Drop any name anchor that pointed at a face in this (now-gone) photo.
+    const names = this._loadNames();
+    for (const key of [...names.keys()]) {
+      if (parseAnchor(key).hash === hash) {
+        names.delete(key);
+        this._dirtyNames = true;
+      }
+    }
     // Remove any avatar crops that came from this photo.
     const dir = path.join(this.getRoot(), THUMB_DIR, FACE_CROP_DIR);
     const n = (rec.faces || []).length;
@@ -393,6 +497,13 @@ function expandBox([x, y, w, h], margin, imgW, imgH) {
   const right = Math.min(imgW, x + w + dx);
   const bottom = Math.min(imgH, y + h + dy);
   return { x: left, y: top, w: Math.max(1, right - left), h: Math.max(1, bottom - top) };
+}
+
+// Split a name anchor key ("<hash>:<faceIdx>") back into its parts. The hash is
+// hex (no colons), so the last colon separates the index.
+function parseAnchor(key) {
+  const i = key.lastIndexOf(':');
+  return { hash: key.slice(0, i), idx: Number(key.slice(i + 1)) };
 }
 
 async function writeJsonAtomic(file, obj) {

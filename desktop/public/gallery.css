@@ -237,10 +237,15 @@ body.has-scrubber main::-webkit-scrollbar { width: 0; height: 0; }
   transition: border-color .12s, background .12s;
 }
 .search-bar:hover { background: var(--surface); border-color: #3a3f49; }
+.search-bar:focus-within { border-color: var(--accent); background: var(--surface); }
 .search-bar .search-ic { color: var(--muted); flex: none; }
-.search-bar.active { border-color: var(--accent); color: var(--text); }
-.search-bar.active .search-ic { color: var(--accent); }
-.search-bar-text { flex: 1; }
+.search-bar.active { border-color: var(--accent); }
+.search-bar.active .search-ic, .search-bar:focus-within .search-ic { color: var(--accent); }
+.search-input {
+  flex: 1; border: none; outline: none; background: transparent;
+  color: var(--text); font-size: 14px; padding: 0;
+}
+.search-input::placeholder { color: var(--muted); }
 
 .face-panel {
   position: absolute; top: calc(100% + 6px); left: 4px; right: 4px; z-index: 40;
@@ -261,7 +266,12 @@ body.has-scrubber main::-webkit-scrollbar { width: 0; height: 0; }
   transition: border-color .12s, transform .12s;
 }
 .face-chip:hover img { border-color: var(--accent); transform: scale(1.05); }
-.face-chip-count { font-size: 11px; color: var(--muted); }
+.face-chip-label {
+  font-size: 11px; color: var(--muted); max-width: 64px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.face-chip-label.named { color: var(--text); font-weight: 600; }
+.face-no-match { margin: 12px 2px 0; }
 .face-see-all {
   margin-top: 12px; background: none; border: none; cursor: pointer;
   color: var(--accent); font-size: 13px; font-weight: 600; padding: 4px 0;
@@ -276,3 +286,9 @@ body.has-scrubber main::-webkit-scrollbar { width: 0; height: 0; }
   width: 30px; height: 30px; border-radius: 50%; object-fit: cover;
   border: 2px solid var(--accent); background: var(--surface-2);
 }
+.person-name-input {
+  padding: 6px 10px; border-radius: 8px;
+  background: var(--surface-2); color: var(--text);
+  border: 1px solid var(--border); font-size: 13px; min-width: 140px;
+}
+.person-name-input:focus { outline: none; border-color: var(--accent); }
