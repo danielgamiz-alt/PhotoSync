@@ -502,6 +502,13 @@ class Thumbnailer {
     this._warmupAbort = true;
   }
 
+  /** True if the gallery requested an on-demand render within `withinMs` — the
+   *  shared "user is actively looking" signal other background passes (e.g. the
+   *  face scan) use to back off so they never compete with on-screen tiles. */
+  recentlyActive(withinMs = 1500) {
+    return Date.now() - this._lastUrgentAt < withinMs;
+  }
+
   /**
    * One-time migration cleanup: the derivative cache used to be JPEG and is now
    * all WebP. Delete any leftover .jpg/.jpeg files in the cache dir so switching

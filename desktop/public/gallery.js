@@ -9,6 +9,7 @@
   const ACCOUNT_KEY = 'photoserver.galleryAccount.v2';
   let accounts = []; // [{name, count}] across the whole library
   let currentAccount = localStorage.getItem(ACCOUNT_KEY); // null until chosen; 'all' = everyone
+  let currentPerson = null; // { id, count } when filtering the grid by a face, else null
   let renderedSig = '';
   let thumbsAvailable = false;
   const selected = new Set();
@@ -97,7 +98,10 @@
     if (firstLoad) $('galleryLoading').classList.remove('hidden');
 
     let data;
-    const q = currentAccount == null ? '' : `?account=${encodeURIComponent(currentAccount)}`;
+    const params = new URLSearchParams();
+    if (currentAccount != null) params.set('account', currentAccount);
+    if (currentPerson != null) params.set('person', currentPerson.id);
+    const q = params.toString() ? '?' + params.toString() : '';
     try {
       data = await fetch('/api/media' + q).then((r) => r.json());
     } catch {
@@ -138,6 +142,7 @@
     renderAccountSelector();
     renderGallery();
     updateSelBar();
+    refreshPeople(); // keep the face-search bar's visibility current (throttled)
   }
 
   function renderAccountSelector() {
@@ -165,6 +170,119 @@
     renderedSig = ''; // force re-render for the new account
     loadMedia();
   };
+
+  // ---- face search ---------------------------------------------------------
+  // The search bar drops down a row of the most common faces (clusters the
+  // server found). Picking one filters the grid to photos of that person; the
+  // whole feature stays hidden unless the server reports faces are available.
+  const DEFAULT_FACE_LIMIT = 12;
+  let peopleTotal = 0; // people with >= the server's min photo count
+  let lastPeopleFetch = 0;
+  let panelExpanded = false; // "See all" toggled
+
+  async function fetchPeople(limit) {
+    try {
+      return await fetch(`/api/people?limit=${limit}`).then((r) => r.json());
+    } catch {
+      return { available: false, people: [], total: 0 };
+    }
+  }
+
+  // Keep the search bar's visibility in sync with what the server has found so
+  // far (the background scan discovers people over time). Throttled — this is
+  // called from the media poll loop.
+  async function refreshPeople(force) {
+    const now = Date.now();
+    if (!force && now - lastPeopleFetch < 10000) return;
+    lastPeopleFetch = now;
+    const data = await fetchPeople(DEFAULT_FACE_LIMIT);
+    peopleTotal = data.total || 0;
+    const show = data.available && data.people.length > 0;
+    $('searchWrap').classList.toggle('hidden', !show);
+    if (!show) closeFacePanel();
+    else if (!$('facePanel').classList.contains('hidden')) renderFaceRow(data.people);
+  }
+
+  function renderFaceRow(list) {
+    const row = $('faceRow');
+    row.innerHTML = list
+      .map(
+        (p) => `<button class="face-chip" data-person="${p.id}" title="${p.count} photo${p.count === 1 ? '' : 's'}">
+          <img src="/media/face?person=${p.id}" alt="" loading="lazy" />
+          <span class="face-chip-count">${p.count}</span>
+        </button>`
+      )
+      .join('');
+    // "See all" appears only when more people exist than the row shows.
+    $('faceSeeAll').classList.toggle('hidden', panelExpanded || peopleTotal <= list.length);
+  }
+
+  async function openFacePanel() {
+    const panel = $('facePanel');
+    panel.classList.remove('hidden');
+    $('searchBar').setAttribute('aria-expanded', 'true');
+    panelExpanded = false;
+    // Fetch fresh on open so newly-found people show up.
+    const data = await fetchPeople(DEFAULT_FACE_LIMIT);
+    peopleTotal = data.total || 0;
+    renderFaceRow(data.people);
+  }
+
+  function closeFacePanel() {
+    $('facePanel').classList.add('hidden');
+    $('searchBar').setAttribute('aria-expanded', 'false');
+  }
+
+  function toggleFacePanel() {
+    if ($('facePanel').classList.contains('hidden')) openFacePanel();
+    else closeFacePanel();
+  }
+
+  function selectPerson(p) {
+    currentPerson = p;
+    closeFacePanel();
+    selected.clear();
+    // Show the active-filter chip with this person's avatar.
+    $('faceFilter').classList.remove('hidden');
+    $('faceFilterAvatar').src = `/media/face?person=${p.id}`;
+    $('searchBar').classList.add('active');
+    renderedSig = ''; // force a re-render for the filtered set
+    loadMedia();
+  }
+
+  function clearPerson() {
+    if (!currentPerson) return;
+    currentPerson = null;
+    $('faceFilter').classList.add('hidden');
+    $('searchBar').classList.remove('active');
+    selected.clear();
+    renderedSig = '';
+    loadMedia();
+  }
+
+  $('searchBar').onclick = toggleFacePanel;
+  $('faceFilterClear').onclick = clearPerson;
+
+  $('faceRow').onclick = (e) => {
+    const chip = e.target.closest('.face-chip');
+    if (!chip) return;
+    const id = Number(chip.getAttribute('data-person'));
+    const count = Number(chip.querySelector('.face-chip-count').textContent) || 0;
+    selectPerson({ id, count });
+  };
+
+  $('faceSeeAll').onclick = async () => {
+    panelExpanded = true;
+    $('facePanel').classList.add('expanded');
+    const data = await fetchPeople(200);
+    peopleTotal = data.total || 0;
+    renderFaceRow(data.people);
+  };
+
+  // Close the panel when clicking outside the search area.
+  document.addEventListener('click', (e) => {
+    if (!$('searchWrap').contains(e.target)) closeFacePanel();
+  });
 
   function renderGallery() {
     const sig = media.map((m) => m.hash).join('|');

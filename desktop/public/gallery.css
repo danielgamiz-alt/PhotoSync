@@ -225,3 +225,54 @@
 /* Replace the native scrollbar with the rail while it's active. */
 body.has-scrubber main { scrollbar-width: none; }
 body.has-scrubber main::-webkit-scrollbar { width: 0; height: 0; }
+
+/* ---- face search ---- */
+.search-wrap { position: relative; padding: 12px 4px 0; max-width: 460px; }
+.search-bar {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 10px 16px; border-radius: 24px; cursor: pointer;
+  background: var(--surface-2); color: var(--muted);
+  border: 1px solid var(--border);
+  font-size: 14px; text-align: left;
+  transition: border-color .12s, background .12s;
+}
+.search-bar:hover { background: var(--surface); border-color: #3a3f49; }
+.search-bar .search-ic { color: var(--muted); flex: none; }
+.search-bar.active { border-color: var(--accent); color: var(--text); }
+.search-bar.active .search-ic { color: var(--accent); }
+.search-bar-text { flex: 1; }
+
+.face-panel {
+  position: absolute; top: calc(100% + 6px); left: 4px; right: 4px; z-index: 40;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 14px; padding: 14px 16px 16px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+.face-panel-head { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 12px; }
+.face-row { display: flex; flex-wrap: wrap; gap: 14px; }
+.face-panel.expanded .face-row { max-height: 320px; overflow-y: auto; padding-right: 4px; }
+.face-chip {
+  display: flex; flex-direction: column; align-items: center; gap: 5px;
+  background: none; border: none; cursor: pointer; padding: 0; width: 60px;
+}
+.face-chip img {
+  width: 56px; height: 56px; border-radius: 50%; object-fit: cover;
+  background: var(--surface-2); border: 2px solid transparent;
+  transition: border-color .12s, transform .12s;
+}
+.face-chip:hover img { border-color: var(--accent); transform: scale(1.05); }
+.face-chip-count { font-size: 11px; color: var(--muted); }
+.face-see-all {
+  margin-top: 12px; background: none; border: none; cursor: pointer;
+  color: var(--accent); font-size: 13px; font-weight: 600; padding: 4px 0;
+}
+.face-see-all:hover { text-decoration: underline; }
+
+.face-filter {
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 4px 0;
+}
+.face-filter-avatar {
+  width: 30px; height: 30px; border-radius: 50%; object-fit: cover;
+  border: 2px solid var(--accent); background: var(--surface-2);
+}

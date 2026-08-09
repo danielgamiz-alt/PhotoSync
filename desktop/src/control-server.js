@@ -78,7 +78,15 @@ async function route(req, res, deps) {
     // account=<name> → just that account; account=all → everyone (dupes kept);
     // omitted → everyone (the client then picks a default account).
     const account = url.searchParams.get('account') || '';
-    const filtered = account && account !== 'all' ? all.filter((m) => m.user === account) : all;
+    let filtered = account && account !== 'all' ? all.filter((m) => m.user === account) : all;
+
+    // person=<clusterId> → only photos containing that face. Applied on top of
+    // the account filter so "Alex's photos of Grandma" works.
+    const person = url.searchParams.get('person');
+    if (person && deps.faceStore && deps.faceStore.available) {
+      const hashes = deps.faceStore.hashesForPerson(person);
+      filtered = filtered.filter((m) => hashes.has(m.hash));
+    }
 
     // Attach each item's ThumbHash (when computed) so the client can paint an
     // instant placeholder with no extra request. `th` is omitted when absent so
@@ -97,6 +105,26 @@ async function route(req, res, deps) {
   if (p === '/api/media/version' && req.method === 'GET') {
     const storage = deps.getStorage();
     return sendJson(res, 200, { rev: storage ? storage.rev : 0, count: storage ? storage.count() : 0 });
+  }
+
+  // The most common faces, for the search panel. Empty when face recognition
+  // isn't available (deps missing) — the client hides the search UI in that
+  // case. `total` lets the client show a "see all" affordance (Phase 2).
+  if (p === '/api/people' && req.method === 'GET') {
+    if (!deps.faceStore || !deps.faceStore.available) {
+      return sendJson(res, 200, { available: false, people: [], total: 0 });
+    }
+    const limit = parseInt(url.searchParams.get('limit') || '12', 10) || 12;
+    const { people, total } = deps.faceStore.people({ limit });
+    return sendJson(res, 200, { available: true, people, total });
+  }
+
+  // A person's avatar crop (square WebP), generated on first request.
+  if (p === '/media/face' && req.method === 'GET') {
+    if (!deps.faceStore || !deps.faceStore.available) return sendJson(res, 404, { error: 'unavailable' });
+    const avatar = await deps.faceStore.avatar(url.searchParams.get('person'));
+    if (!avatar) return sendJson(res, 404, { error: 'no avatar' });
+    return serveFile(req, res, avatar, mimeFor(avatar));
   }
 
   if (p === '/media/thumb' && req.method === 'GET') {

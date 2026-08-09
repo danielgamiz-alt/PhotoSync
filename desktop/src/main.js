@@ -12,6 +12,7 @@ const { Storage } = require('../../server/src/storage');
 const { ActivityLog } = require('./activity-log');
 const { Notifier } = require('./notifications');
 const { Thumbnailer } = require('./gallery-store');
+const { FaceStore } = require('./face-store');
 const { TrashStore } = require('./trash-store');
 const { startControlServer } = require('./control-server');
 const { createTray } = require('./tray');
@@ -131,6 +132,9 @@ async function main() {
   const activityLog = new ActivityLog();
   const notifier = new Notifier(prefs.notificationsEnabled !== false);
   const thumbnailer = new Thumbnailer(() => storage.root);
+  // Face recognition (optional): detects + clusters faces so the gallery can be
+  // searched by person. Disables itself cleanly if its ML deps aren't installed.
+  const faceStore = new FaceStore(() => storage.root, thumbnailer);
   const trashStore = new TrashStore(() => storage.root);
   await trashStore.init(); // loads + purges items past the 30-day window
 
@@ -166,6 +170,9 @@ async function main() {
 
   // Kick off background thumbnail warmup (non-blocking).
   thumbnailer.warmUp(storage.list()).catch(() => {});
+  // …and the face scan (detect + cluster). No-op if the ML deps are absent; it
+  // yields to on-screen thumbnails so it never competes with active browsing.
+  faceStore.warmUp(storage.list()).catch(() => {});
 
   let storedBatch = 0;
   let storedTimer = null;
@@ -173,7 +180,10 @@ async function main() {
     lastUploadAt = Date.now();
     mirrorCopy(rel); // also copy to the second drive, if configured
     // Warm up the new file's thumbnail + blur in the background.
-    thumbnailer.warmUp([storage.get(hash) ? { ...storage.get(hash), hash, path: rel } : { hash, path: rel, type: 'image' }]).catch(() => {});
+    const warmItem = storage.get(hash) ? { ...storage.get(hash), hash, path: rel } : { hash, path: rel, type: 'image' };
+    thumbnailer.warmUp([warmItem]).catch(() => {});
+    // Detect + cluster the new file's faces too, so search stays current.
+    faceStore.warmUp([warmItem]).catch(() => {});
     storedBatch++;
     syncTrayThrottled();
     clearTimeout(storedTimer);
@@ -350,6 +360,8 @@ async function main() {
       /* ignore */
     }
     thumbnailer.cancelWarmUp();
+    faceStore.cancelWarmUp();
+    await faceStore.dispose().catch(() => {}); // stop the face worker pool
     await thumbnailer.dispose().catch(() => {}); // stop the HEIC worker thread
     if (tray) tray.kill();
     process.exit(0);
@@ -379,10 +391,12 @@ async function main() {
       persistConfig();
       // Re-point the shared storage at the new folder (gallery + uploader).
       thumbnailer.cancelWarmUp();
+      faceStore.cancelWarmUp();
       storage = new Storage(config.storagePath);
       await storage.init();
       photoServer.storage = storage;
       thumbnailer.warmUp(storage.list()).catch(() => {});
+      faceStore.warmUp(storage.list()).catch(() => {});
       activityLog.add('info', `Storage folder set to ${config.storagePath}`);
       if (photoServer.running) await safeRestart();
       return getStatus();
@@ -390,6 +404,7 @@ async function main() {
     pickFolder: () => pickFolder(config.storagePath),
     getStorage: () => storage,
     thumbnailer,
+    faceStore,
     // Delete = move to the recycle bin (restorable for 30 days).
     async deleteMedia(hashes) {
       const all = storage.list();
@@ -405,6 +420,7 @@ async function main() {
         }
         await storage.remove(h); // index cleanup; files are already in .trash
         await thumbnailer.forget(h);
+        await faceStore.forget(h); // drop its faces + avatars from search
         trashed++;
       }
       if (trashed > 0) {
@@ -429,6 +445,9 @@ async function main() {
             filename: e.name, takenAt: e.takenAt, username: e.user,
           });
           await thumbnailer.forget(e.hash);
+          await faceStore.forget(e.hash); // clear stale face data before re-scan
+          const back = storage.get(e.hash);
+          if (back) faceStore.warmUp([{ ...back, hash: e.hash }]).catch(() => {});
           await trashStore.deleteForever(id);
           restored++;
         } catch (err) {
