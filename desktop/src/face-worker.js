@@ -20,11 +20,14 @@ let det = null; // SCRFD detector session
 let rec = null; // ArcFace recognizer session
 
 const DET_SIZE = 640;       // SCRFD square input (image is letterboxed into it)
-const DET_THRESH = 0.5;     // detection confidence floor
 const NMS_THRESH = 0.4;
 const STRIDES = [8, 16, 32];
 const NUM_ANCHORS = 2;
-const MIN_FACE = 20;        // ignore faces smaller than this (px) — unreliable
+// Quality gates, supplied per model pack (see face-models.js). Below these a
+// detection is usually a logo/pattern rather than a face, or is too small to
+// embed reliably — both of which pollute a person's group with the wrong faces.
+const DET_THRESH = typeof workerData.detThreshold === 'number' ? workerData.detThreshold : 0.7;
+const MIN_FACE = typeof workerData.minFace === 'number' ? workerData.minFace : 32;
 
 // ArcFace's canonical 5-point template at 112x112 (eyes, nose, mouth corners).
 const TEMPLATE = [

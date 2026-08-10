@@ -16,7 +16,12 @@ const { Storage } = require('../../server/src/storage');
 const { Thumbnailer } = require('../src/gallery-store');
 const { startControlServer } = require('../src/control-server');
 const { Clusterer, normalize, DIM } = require('../src/face-cluster');
-const { FaceStore, ENGINE } = require('../src/face-store');
+const { FaceStore } = require('../src/face-store');
+const faceModels = require('../src/face-models');
+
+// The bundled pack is what a default FaceStore runs, so its engine string is
+// what freshly-written face data must carry.
+const ENGINE = faceModels.get('buffalo_s').engine;
 
 const PORT = 8544;
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -48,7 +53,7 @@ const PNG_1x1 = Buffer.from(
   '05fe02fea7c2b6000000000049454e44ae426082', 'hex');
 
 function clusterTests() {
-  const c = new Clusterer();
+  const c = new Clusterer({ join: 0.5, merge: 0.46 });
   const a0 = emb(0), a1 = emb(0, 0.02), a2 = emb(0, 0.04), b0 = emb(50);
   c.add(a0, { hash: 'a', faceIdx: 0, score: 0.9 });
   c.add(a1, { hash: 'b', faceIdx: 0, score: 0.95 });
@@ -68,7 +73,7 @@ function clusterTests() {
     { hash: 'a', faceIdx: 0, score: 0.5, emb: emb(0) },
     { hash: 'd', faceIdx: 0, score: 0.9, emb: emb(50) },
     { hash: 'b', faceIdx: 0, score: 0.8, emb: emb(0, 0.02) },
-  ]);
+  ], { join: 0.5, merge: 0.46 });
   check('cluster: rebuild groups the same way', rebuilt.clusters.length === 2);
 }
 
@@ -85,7 +90,7 @@ function nameStoreTests() {
       hashB: { faces: [{ box: [0, 0, 10, 10], score: 0.8, person: 2, e: quant(eB) }] },
     },
   }));
-  const seed = new Clusterer();
+  const seed = new Clusterer({ join: 0.5, merge: 0.46 });
   seed.add(eA, { hash: 'hashA', faceIdx: 0, score: 0.9 });
   seed.add(eB, { hash: 'hashB', faceIdx: 0, score: 0.8 });
   fs.writeFileSync(path.join(thumbs, 'people.json'), JSON.stringify(seed.toJSON()));
@@ -117,9 +122,31 @@ function nameStoreTests() {
   check('facestore: mismatched engine data is discarded', store2.people({}).people.length === 0 && store2.hashesForPerson(1).size === 0);
 }
 
+// The model-pack registry. The two packs must stay distinguishable: separate
+// engine strings (so switching re-scans instead of mixing vector spaces) and
+// separate thresholds (reusing one pack's numbers on the other merges people).
+function modelPackTests() {
+  const s = faceModels.get('buffalo_s');
+  const l = faceModels.get('buffalo_l');
+  check('models: engine strings differ per pack', s.engine !== l.engine);
+  check('models: thresholds are per-pack', s.join !== l.join && s.merge !== l.merge);
+  check('models: merge is looser than join', s.merge < s.join && l.merge < l.join);
+  check('models: quality gates set on both', s.detThreshold > 0 && s.minFace > 0 && l.detThreshold > 0 && l.minFace > 0);
+  check('models: bundled pack is installed', faceModels.isInstalled('buffalo_s'));
+  check('models: unknown pack falls back to default', faceModels.get('nope').id === faceModels.DEFAULT_PACK);
+  check('models: resolve always yields a runnable pack', faceModels.resolve('buffalo_l').pack.id !== undefined);
+  // buffalo_l is too big for git, so it must be declared as a download with an
+  // integrity check rather than bundled.
+  check('models: large pack is download-on-demand + checksummed',
+    l.bundled === false && !!l.download.zipSha256 && Object.keys(l.download.files).length === 2);
+  const listed = faceModels.listPacks();
+  check('models: listPacks reports install state', listed.length === 2 && listed.every((p) => typeof p.installed === 'boolean'));
+}
+
 async function main() {
   clusterTests();
   nameStoreTests();
+  modelPackTests();
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'psf-'));
   const storage = new Storage(dir);
@@ -151,6 +178,7 @@ async function main() {
     getStatus: async () => ({}), recentActivity: () => [], getStorage: () => storage,
     thumbnailer, faceStore: fakeFaceStore,
     setFacePace: async (pace) => ({ facePace: pace }),
+    setFaceModel: async (pack) => ({ faceModel: { selected: pack } }),
   };
 
   const server = await startControlServer(deps);
@@ -171,6 +199,10 @@ async function main() {
     check('api/people/name: 400 without person', badName.status === 400);
     const pace = await fetch(`${BASE}/api/face-pace`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pace: 'faster' }) }).then((r) => r.json());
     check('api/face-pace: sets pace', pace.facePace === 'faster');
+    const model = await fetch(`${BASE}/api/face-model`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pack: 'buffalo_l' }) }).then((r) => r.json());
+    check('api/face-model: selects a pack', model.faceModel.selected === 'buffalo_l');
+    const badModel = await fetch(`${BASE}/api/face-model`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}) });
+    check('api/face-model: 400 without pack', badModel.status === 400);
     check('present: both seed hashes exist', Boolean(h1 && h2));
   } finally {
     server.close();

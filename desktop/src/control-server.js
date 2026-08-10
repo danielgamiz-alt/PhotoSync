@@ -316,6 +316,12 @@ async function route(req, res, deps) {
     return sendJson(res, 200, await deps.setNotifications(!!body.enabled));
   }
 
+  if (p === '/api/face-model' && req.method === 'POST') {
+    const body = await readJson(req);
+    if (typeof body.pack !== 'string') throw httpError(400, 'pack required');
+    return sendJson(res, 200, await deps.setFaceModel(body.pack));
+  }
+
   if (p === '/api/face-pace' && req.method === 'POST') {
     const body = await readJson(req);
     return sendJson(res, 200, await deps.setFacePace(typeof body.pace === 'string' ? body.pace : 'gentle'));

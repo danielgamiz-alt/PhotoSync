@@ -17,11 +17,12 @@
 // vectors (no image decoding / model inference), so it's cheap to run often.
 
 const DIM = 512;
-// Cosine-similarity thresholds calibrated on the real library for buffalo_s
-// (w600k_mbf). JOIN is used in the leader pass; MERGE (a touch looser) in the
-// centroid-merge pass. Same person typically ~0.5–0.8, different people <~0.3.
-const T_JOIN = 0.5;
-const T_MERGE = 0.46;
+// Fallback cosine thresholds. In practice the active model pack supplies its
+// own (see face-models.js) because the two packs' similarity distributions
+// differ — reusing one pack's numbers on the other merges different people.
+// JOIN is used in the leader pass; MERGE (slightly looser) in the merge pass.
+const T_JOIN = 0.62;
+const T_MERGE = 0.58;
 
 const dot = (a, b) => {
   let s = 0;

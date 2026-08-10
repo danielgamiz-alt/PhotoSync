@@ -7,19 +7,17 @@ const { Worker } = require('worker_threads');
 
 const { THUMB_DIR } = require('./gallery-store');
 const { Clusterer, normalize, DIM } = require('./face-cluster');
+const faceModels = require('./face-models');
 
 // Face recognition (InsightFace: SCRFD + ArcFace via onnxruntime-node) is an
 // optional enhancement layered on the thumbnail cache. It needs onnxruntime,
-// sharp, and the model files present; otherwise the whole feature disables
+// sharp, and an installed model pack; otherwise the whole feature disables
 // cleanly and the dashboard hides the search bar.
-const MODELS_DIR = path.join(__dirname, '..', 'models', 'buffalo_s');
-const DET_FILE = 'det_500m.onnx';
-const REC_FILE = 'w600k_mbf.onnx';
-
-// Bumped when anything about how embeddings are produced changes (model, align,
-// format). A mismatch on load discards the old face data and re-scans, so we
-// never mix embeddings from two different engines in one cluster space.
-const ENGINE = 'buffalo_s.v1';
+//
+// Which pack is active matters beyond speed: embeddings from two packs are not
+// comparable, so the pack's `engine` string is stamped into faces.json and a
+// mismatch on load discards the old data and re-scans rather than mixing two
+// vector spaces in one cluster (which would group the wrong people together).
 
 const FACES_FILE = 'faces.json';
 const PEOPLE_FILE = 'people.json';
@@ -44,11 +42,11 @@ const PACES = {
 };
 const DEFAULT_PACE = 'gentle';
 
-function depsAvailable() {
+function runtimeAvailable() {
   for (const m of ['onnxruntime-node', 'sharp']) {
     try { require.resolve(m); } catch { return false; }
   }
-  return fs.existsSync(path.join(MODELS_DIR, DET_FILE)) && fs.existsSync(path.join(MODELS_DIR, REC_FILE));
+  return true;
 }
 
 let sharp = null;
@@ -58,13 +56,16 @@ class FaceStore {
   /**
    * @param {() => string} getRoot     current storage root
    * @param {Thumbnailer}  thumbnailer used for the HEIC-safe full-frame input
-   * @param {object}       [options]   { getPace: () => 'gentle'|'balanced'|'faster' }
+   * @param {object}       [options]   { getPace: () => 'gentle'|'balanced'|'faster',
+   *                                     getPack: () => 'buffalo_s'|'buffalo_l' }
    */
   constructor(getRoot, thumbnailer, options = {}) {
     this.getRoot = getRoot;
     this.thumbnailer = thumbnailer;
     this.getPace = options.getPace || (() => DEFAULT_PACE);
-    this._enabled = depsAvailable() && sharp !== null;
+    this.getPack = options.getPack || (() => faceModels.DEFAULT_PACK);
+    this._runtime = runtimeAvailable() && sharp !== null;
+    this._enabled = this._runtime && faceModels.resolve(this.getPack()) !== null;
     this._items = null;      // Map<hash, { faces:[{box,score,person,emb:Float32}] }>
     this._clusterer = null;
     this._names = null;      // Map<"<hash>:<idx>", name>
@@ -80,7 +81,26 @@ class FaceStore {
     this._nextJob = 1;
   }
 
-  get available() { return this._enabled; }
+  // Evaluated live: a model pack can be installed (downloaded) while running.
+  get available() {
+    this._enabled = this._runtime && faceModels.resolve(this.getPack()) !== null;
+    return this._enabled;
+  }
+
+  /** The pack actually in use ({ pack, dir }), falling back to the bundled one. */
+  _active() {
+    return faceModels.resolve(this.getPack());
+  }
+
+  _engine() {
+    const a = this._active();
+    return a ? a.pack.engine : 'none';
+  }
+
+  _thresholds() {
+    const a = this._active();
+    return a ? { join: a.pack.join, merge: a.pack.merge } : {};
+  }
 
   _pace() { return PACES[this.getPace()] || PACES[DEFAULT_PACE]; }
 
@@ -93,7 +113,7 @@ class FaceStore {
     this._items = new Map();
     try {
       const obj = JSON.parse(fs.readFileSync(this._file(FACES_FILE), 'utf8'));
-      if (obj && obj.engine === ENGINE && obj.items) {
+      if (obj && obj.engine === this._engine() && obj.items) {
         for (const [hash, rec] of Object.entries(obj.items)) {
           const faces = (rec.faces || []).map((f) => ({
             box: f.box, score: f.score, person: f.person == null ? null : f.person,
@@ -101,8 +121,9 @@ class FaceStore {
           }));
           this._items.set(hash, { faces });
         }
-      } else if (obj && obj.engine !== ENGINE) {
-        // A different engine produced the old data — discard it and re-scan.
+      } else if (obj && obj.engine !== this._engine()) {
+        // A different model produced the old data — its vectors aren't
+        // comparable with this pack's, so discard and re-scan.
         this._wipeStale();
       }
     } catch {
@@ -119,16 +140,18 @@ class FaceStore {
     }
     try { fs.rmSync(this._file(FACE_CROP_DIR), { recursive: true, force: true }); } catch { /* ignore */ }
     this._items = new Map();
-    this._clusterer = new Clusterer();
+    this._clusterer = new Clusterer(this._thresholds());
     this._names = new Map();
   }
 
   _loadClusterer() {
     if (this._clusterer) return this._clusterer;
     try {
-      this._clusterer = Clusterer.fromJSON(JSON.parse(fs.readFileSync(this._file(PEOPLE_FILE), 'utf8')));
+      // Persisted thresholds are overridden by the active pack's, so a
+      // re-tuned pack takes effect on the next recompute.
+      this._clusterer = Clusterer.fromJSON({ ...JSON.parse(fs.readFileSync(this._file(PEOPLE_FILE), 'utf8')), ...this._thresholds() });
     } catch {
-      this._clusterer = new Clusterer();
+      this._clusterer = new Clusterer(this._thresholds());
     }
     return this._clusterer;
   }
@@ -159,7 +182,7 @@ class FaceStore {
         for (const [hash, rec] of this._items) {
           items[hash] = { faces: rec.faces.map((f) => ({ box: f.box, score: f.score, person: f.person, e: f.emb ? quant(f.emb) : null })) };
         }
-        await writeJsonAtomic(this._file(FACES_FILE), { engine: ENGINE, items });
+        await writeJsonAtomic(this._file(FACES_FILE), { engine: this._engine(), items });
       }
       if (this._dirtyPeople && this._clusterer) {
         this._dirtyPeople = false;
@@ -246,7 +269,7 @@ class FaceStore {
       rec.faces.forEach((f, i) => { if (f.emb) flat.push({ hash, faceIdx: i, score: f.score, emb: f.emb }); });
     }
     if (!flat.length) return;
-    const c = Clusterer.rebuild(flat);
+    const c = Clusterer.rebuild(flat, this._thresholds());
     // Stamp each face with the cluster it landed in.
     for (const [, rec] of this._loadItems()) for (const f of rec.faces) f.person = null;
     for (const cl of c.clusters) {
@@ -264,6 +287,7 @@ class FaceStore {
   // ---- worker pool ---------------------------------------------------------
 
   _detect(imgPath) {
+    if (!this._active()) return Promise.resolve([]); // no pack — never leave a caller hanging
     return new Promise((resolve) => { this._queue.push({ imgPath, resolve }); this._pump(); });
   }
 
@@ -284,10 +308,14 @@ class FaceStore {
     const idle = this._pool.find((s) => !s.busy);
     if (idle) return idle;
     if (this._pool.length >= this._pace().workers) return null;
+    const active = this._active();
+    if (!active) return null; // no usable model pack installed
     const workerData = {
-      detPath: path.join(MODELS_DIR, DET_FILE),
-      recPath: path.join(MODELS_DIR, REC_FILE),
+      detPath: path.join(active.dir, active.pack.det),
+      recPath: path.join(active.dir, active.pack.rec),
       intraOp: this._pace().intraOp,
+      detThreshold: active.pack.detThreshold,
+      minFace: active.pack.minFace,
     };
     const slot = { worker: new Worker(path.join(__dirname, 'face-worker.js'), { workerData }), busy: false };
     slot.worker.on('message', (msg) => this._settle(slot, msg));
@@ -319,6 +347,32 @@ class FaceStore {
   }
 
   cancelWarmUp() { this._warmupAbort = true; }
+
+  /**
+   * Drop every worker and in-memory cache so the next scan picks up a newly
+   * selected model pack. The on-disk face data is left alone — _loadItems sees
+   * the engine mismatch and clears it, which also re-scans the library.
+   */
+  async reload() {
+    await this.dispose();
+    this._items = null;
+    this._clusterer = null;
+    this._names = null;
+    this._sinceRecluster = 0;
+    this._warmupAbort = false;
+  }
+
+  /** Model/accuracy state for the dashboard. */
+  describe() {
+    const active = this._active();
+    return {
+      available: this.available,
+      runtime: this._runtime,
+      selected: this.getPack(),
+      active: active ? active.pack.id : null,
+      packs: faceModels.listPacks(),
+    };
+  }
 
   async dispose() {
     this._warmupAbort = true;
@@ -486,4 +540,4 @@ async function writeJsonAtomic(file, obj) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-module.exports = { FaceStore, ENGINE, PACES };
+module.exports = { FaceStore, PACES };

@@ -13,6 +13,7 @@ const { ActivityLog } = require('./activity-log');
 const { Notifier } = require('./notifications');
 const { Thumbnailer } = require('./gallery-store');
 const { FaceStore } = require('./face-store');
+const faceModels = require('./face-models');
 const { TrashStore } = require('./trash-store');
 const { startControlServer } = require('./control-server');
 const { createTray } = require('./tray');
@@ -138,7 +139,10 @@ async function main() {
   // scan uses; default gentle so it sips CPU.
   const faceStore = new FaceStore(() => storage.root, thumbnailer, {
     getPace: () => prefs.facePace || 'gentle',
+    getPack: () => prefs.facePack || faceModels.DEFAULT_PACK,
   });
+  // Progress/errors for an in-flight high-accuracy model download.
+  let faceModelDownload = null;
   const trashStore = new TrashStore(() => storage.root);
   await trashStore.init(); // loads + purges items past the 30-day window
 
@@ -325,6 +329,7 @@ async function main() {
       mirror: mirrorStatus(),
       faceSearch: faceStore.available,
       facePace: prefs.facePace || 'gentle',
+      faceModel: { ...faceStore.describe(), download: faceModelDownload },
     };
   }
 
@@ -532,6 +537,50 @@ async function main() {
       notifier.enabled = enabled;
       prefs.notificationsEnabled = enabled;
       savePrefs(prefs);
+      return getStatus();
+    },
+    // Switch the face-recognition model pack. The high-accuracy pack is too
+    // large to ship, so it's downloaded (verified) on first use. Switching
+    // invalidates every stored embedding — the two models' vectors aren't
+    // comparable — so the library is re-scanned afterwards.
+    async setFaceModel(packId) {
+      const pack = faceModels.get(packId);
+      if (faceModelDownload && faceModelDownload.state === 'downloading') {
+        return { ...(await getStatus()), busy: true };
+      }
+      if (!faceModels.isInstalled(pack.id)) {
+        faceModelDownload = { pack: pack.id, state: 'downloading', percent: 0 };
+        activityLog.add('info', `Downloading ${pack.label} face model...`);
+        // Download in the background so the dashboard stays responsive; the
+        // status endpoint reports progress.
+        (async () => {
+          const res = await faceModels.ensure(pack.id, (p) => {
+            faceModelDownload = { pack: pack.id, state: 'downloading', percent: p.percent };
+          });
+          if (!res.ok) {
+            faceModelDownload = { pack: pack.id, state: 'error', error: res.error };
+            activityLog.add('error', `Face model download failed: ${res.error}`);
+            return;
+          }
+          faceModelDownload = { pack: pack.id, state: 'ready', percent: 100 };
+          prefs.facePack = pack.id;
+          savePrefs(prefs);
+          activityLog.add('info', `${pack.label} face model installed - re-scanning faces`);
+          await faceStore.reload();
+          faceStore.warmUp(storage.list()).catch(() => {});
+        })().catch((e) => {
+          faceModelDownload = { pack: pack.id, state: 'error', error: String(e.message || e) };
+        });
+        return getStatus();
+      }
+      if ((prefs.facePack || faceModels.DEFAULT_PACK) !== pack.id) {
+        prefs.facePack = pack.id;
+        savePrefs(prefs);
+        activityLog.add('info', `Face recognition set to ${pack.label} - re-scanning faces`);
+        await faceStore.reload();
+        faceStore.warmUp(storage.list()).catch(() => {});
+      }
+      faceModelDownload = null;
       return getStatus();
     },
     // How hard the background face scan works (gentle/balanced/faster). Takes

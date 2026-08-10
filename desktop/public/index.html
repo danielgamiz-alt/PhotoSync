@@ -225,6 +225,14 @@
         <h2>Face search</h2>
         <p class="muted small">Faces are detected and grouped on this PC so you can search photos by person. Nothing leaves your computer.</p>
         <label class="field">
+          <span>Recognition accuracy</span>
+          <select id="faceModel" class="acct-select">
+            <option value="buffalo_s">Standard — fast, included</option>
+            <option value="buffalo_l">High accuracy — best at telling similar people apart (one-time ~275 MB download)</option>
+          </select>
+        </label>
+        <p id="faceModelHint" class="muted small"></p>
+        <label class="field">
           <span>Background processing speed</span>
           <select id="facePace" class="acct-select">
             <option value="gentle">Gentle — barely uses the PC (slowest)</option>

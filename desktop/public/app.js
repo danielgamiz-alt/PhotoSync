@@ -122,6 +122,7 @@ function render(s) {
   // Face-search settings appear only when the feature is available on this PC.
   $('faceCard').classList.toggle('hidden', !s.faceSearch);
   if (s.faceSearch && s.facePace) setInput($('facePace'), s.facePace);
+  renderFaceModel(s.faceModel);
 
   if (s.version) {
     $('appVersion').textContent = 'v' + s.version;
@@ -133,6 +134,26 @@ function render(s) {
 }
 
 // Always-visible reassurance line under the header.
+// Face-recognition model picker: reflects the selected pack, download progress
+// for the on-demand high-accuracy pack, and whether a re-scan is under way.
+function renderFaceModel(fm) {
+  if (!fm) return;
+  setInput($('faceModel'), fm.selected || 'buffalo_s');
+  const hint = $('faceModelHint');
+  const d = fm.download;
+  if (d && d.state === 'downloading') {
+    hint.textContent = `Downloading the high-accuracy model… ${d.percent || 0}%`;
+  } else if (d && d.state === 'error') {
+    hint.textContent = `Download failed: ${d.error}. Still using ${fm.active === 'buffalo_l' ? 'High accuracy' : 'Standard'}.`;
+  } else if (fm.selected !== fm.active) {
+    hint.textContent = 'Selected model is not installed yet — using Standard for now.';
+  } else if (fm.active === 'buffalo_l') {
+    hint.textContent = 'Using the high-accuracy model.';
+  } else {
+    hint.textContent = 'Switching models re-scans your photos in the background (each photo is processed once).';
+  }
+}
+
 function renderStatusStrip(s) {
   const strip = $('statusStrip');
   let warn = false;
@@ -311,6 +332,10 @@ $('notifications').onchange = action(async (e) => {
 
 $('facePace').onchange = action(async (e) => {
   render(await api('/api/face-pace', 'POST', { pace: e.target.value }));
+});
+
+$('faceModel').onchange = action(async (e) => {
+  render(await api('/api/face-model', 'POST', { pack: e.target.value }));
 });
 
 $('copyUrl').onclick = () => {
