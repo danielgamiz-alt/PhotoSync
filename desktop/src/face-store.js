@@ -271,7 +271,15 @@ class FaceStore {
     this._loadIndex();
     this._loadNames();
     const pending = items.filter((m) => m.type !== 'video' && !map.has(m.hash));
-    if (!pending.length) return;
+    if (!pending.length) {
+      // Nothing new to look at, but faces left unassigned by an earlier scan can
+      // usually be placed now that the library is fuller — and a library scanned
+      // by a build that persisted stale ids repairs itself here. Only touches the
+      // leftovers, so it costs nothing when there are none.
+      this._sweep();
+      await this._flush();
+      return;
+    }
     const pace = this._pace();
     const root = this.getRoot();
     this._scanning = true;
