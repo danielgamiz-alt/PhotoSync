@@ -97,15 +97,23 @@ class PeopleIndex {
     this._cap = cap;
   }
 
-  /** Add a face's embedding without assigning it. Returns its row index. */
-  put({ hash, faceIdx, score = 0, emb }) {
+  /**
+   * Add a face's embedding without assigning it, or overwrite the embedding of a
+   * face already known (a photo re-scanned after being restored). Returns its row.
+   */
+  put({ hash, faceIdx, score = 0, size = 0, emb }) {
     const anchor = anchorOf(hash, faceIdx);
     const existing = this._rowByAnchor.get(anchor);
-    const row = existing == null ? this.n++ : existing;
-    if (existing == null) {
-      this._grow(1);
-      this.meta[row] = { hash, faceIdx, score, person: null };
+    let row = existing;
+    if (row == null) {
+      this._grow(1); // must come before claiming the row, so the buffer can hold it
+      row = this.n++;
+      this.meta[row] = { hash, faceIdx, score, size, person: null };
       this._rowByAnchor.set(anchor, row);
+    } else {
+      // A re-scan can change how clearly the face was detected.
+      this.meta[row].score = score;
+      this.meta[row].size = size;
     }
     this._vec.set(emb, row * DIM);
     return row;
@@ -312,15 +320,32 @@ class PeopleIndex {
     return g;
   }
 
-  /** The clearest face of a person, used for its avatar and as a name anchor. */
-  repOf(id) {
+  /**
+   * How good a face is as the picture OF this person. Detection score alone
+   * picked tiny faces: above ~0.9 the detector is simply saying "definitely a
+   * face", and among those the one that fills more of the frame makes the sharper
+   * avatar. `size` is the face's short edge as a fraction of the photo, so the
+   * square root keeps a much larger face preferred without letting one enormous
+   * blurry close-up beat a clean portrait.
+   */
+  _quality(m) {
+    return (m.score || 0) * Math.sqrt(m.size || 0.0001);
+  }
+
+  _bestOf(rows) {
     let best = null;
-    for (let r = 0; r < this.n; r++) {
+    for (const r of rows) {
       const m = this.meta[r];
-      if (m.person !== Number(id)) continue;
-      if (!best || (m.score || 0) > (best.score || 0)) best = m;
+      if (!best || this._quality(m) > this._quality(best)) best = m;
     }
     return best ? { hash: best.hash, faceIdx: best.faceIdx, score: best.score || 0 } : null;
+  }
+
+  /** The face that best represents a person — its avatar and its name anchor. */
+  repOf(id) {
+    const rows = [];
+    for (let r = 0; r < this.n; r++) if (this.meta[r].person === Number(id)) rows.push(r);
+    return this._bestOf(rows);
   }
 
   /** People with at least `minSize` faces, largest first: { id, count, rep }. */
@@ -328,9 +353,7 @@ class PeopleIndex {
     const out = [];
     for (const [id, rows] of this.groups()) {
       if (rows.length < minSize) continue;
-      let best = null;
-      for (const r of rows) if (!best || (this.meta[r].score || 0) > (best.score || 0)) best = this.meta[r];
-      out.push({ id, count: rows.length, rep: best ? { hash: best.hash, faceIdx: best.faceIdx, score: best.score || 0 } : null });
+      out.push({ id, count: rows.length, rep: this._bestOf(rows) });
     }
     return out.sort((a, b) => b.count - a.count);
   }
@@ -339,6 +362,29 @@ class PeopleIndex {
   personOf(hash, faceIdx) {
     const row = this.row(anchorOf(hash, faceIdx));
     return row == null ? null : this.meta[row].person;
+  }
+
+  /**
+   * A person's faces, least typical first — each one's similarity to the group's
+   * average, ascending. This is the order that matters for reviewing a group:
+   * if a face doesn't belong, it is by definition the one least like the rest, so
+   * it surfaces at the top instead of being buried among hundreds of correct
+   * ones. `sim` comes back with each face so the caller can show how sure it is.
+   */
+  facesOf(id) {
+    const pid = Number(id);
+    const rows = [];
+    for (let r = 0; r < this.n; r++) if (this.meta[r].person === pid) rows.push(r);
+    if (!rows.length) return [];
+    const mean = new Float64Array(DIM);
+    for (const r of rows) for (let i = 0; i < DIM; i++) mean[i] += this._vec[r * DIM + i];
+    const centre = normalize(Float32Array.from(mean));
+    return rows
+      .map((r) => {
+        const m = this.meta[r];
+        return { hash: m.hash, faceIdx: m.faceIdx, score: m.score, sim: Math.round(this._sim(r, centre) * 1000) / 1000 };
+      })
+      .sort((a, b) => a.sim - b.sim);
   }
 
   /** Drop every face of a deleted photo, along with corrections that named it. */

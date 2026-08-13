@@ -257,6 +257,14 @@
     closeFacePanel();
     closePersonEdit(); // the previous person's faces don't belong to this one
     selected.clear();
+    // Searching for a person means "find this human", not "find this human in
+    // one account" — and the account picker defaults to a single account, so a
+    // face that appears in both showed only part of its photos. Switch to
+    // everyone, visibly, so the picker still says what is being shown.
+    if (currentAccount !== 'all') {
+      currentAccount = 'all';
+      localStorage.setItem(ACCOUNT_KEY, currentAccount);
+    }
     // Show the active-filter chip with this person's avatar + name field.
     $('faceFilter').classList.remove('hidden');
     $('faceFilterAvatar').src = `/media/face?person=${p.id}`;

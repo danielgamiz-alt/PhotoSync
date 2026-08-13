@@ -3,6 +3,7 @@
 const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
+const os = require('os');
 const { Worker } = require('worker_threads');
 
 const { THUMB_DIR } = require('./gallery-store');
@@ -45,10 +46,22 @@ const WORKER_TIMEOUT_MS = 60000;
 // CPU pacing presets. `duty` = fraction of wall-clock the scan spends working
 // (the rest it sleeps), so "gentle" sips CPU in the background even though it
 // takes longer. `intraOp` caps onnxruntime's own thread pool per worker.
+//
+// The thread counts are a FRACTION OF THIS MACHINE rather than fixed numbers.
+// They used to be absolute, which meant "gentle" was one worker on two threads
+// whether the PC had four cores or thirty-two — on a big machine that is ~2% of
+// it, and turns a 25k-photo library into a multi-day scan for no reason. The
+// scan also pauses entirely while the gallery is being used, so it stays
+// unobtrusive without having to be this timid.
+const CORES = Math.max(2, os.cpus().length || 4);
+const share = (fraction, max) => Math.max(1, Math.min(max, Math.round(CORES * fraction)));
 const PACES = {
-  gentle: { workers: 1, intraOp: 2, duty: 0.35 },
-  balanced: { workers: 1, intraOp: 3, duty: 0.65 },
-  faster: { workers: 2, intraOp: 4, duty: 1.0 },
+  // ~1/8 of the machine, and idle two thirds of the time on top of that.
+  gentle: { workers: share(1 / 8, 2), intraOp: 2, duty: 0.35 },
+  // ~1/4 of the machine.
+  balanced: { workers: share(1 / 8, 3), intraOp: 3, duty: 0.65 },
+  // ~half the machine, flat out.
+  faster: { workers: share(1 / 4, 4), intraOp: 4, duty: 1.0 },
 };
 const DEFAULT_PACE = 'gentle';
 
@@ -183,7 +196,7 @@ class FaceStore {
     for (const [hash, rec] of items) {
       rec.faces.forEach((f, faceIdx) => {
         if (!f.emb) return;
-        const row = this._index.put({ hash, faceIdx, score: f.score, emb: f.emb });
+        const row = this._index.put({ hash, faceIdx, score: f.score, size: faceSize(f.box), emb: f.emb });
         this._index.meta[row].person = f.person == null ? null : f.person;
         if (f.person != null && f.person >= this._index.nextId) this._index.nextId = f.person + 1;
       });
@@ -343,7 +356,7 @@ class FaceStore {
     };
     this._loadItems().set(hash, rec);
     rec.faces.forEach((f, idx) => {
-      if (f.emb) f.person = index.add(f.emb, { hash, faceIdx: idx, score: f.score });
+      if (f.emb) f.person = index.add(f.emb, { hash, faceIdx: idx, score: f.score, size: faceSize(f.box) });
     });
     this._dirtyItems = true;
     if (detected.length) {
@@ -637,19 +650,12 @@ class FaceStore {
   }
 
   /**
-   * Every face of a person, newest photos first, so the UI can show what it put
-   * in a group and let the user pull the wrong ones out.
+   * Every face of a person, least typical first, so the UI can show what it put
+   * in a group and the wrong ones are the first thing the user sees.
    */
   facesOfPerson(id) {
     if (!this._enabled) return [];
-    const index = this._loadIndex();
-    const pid = Number(id);
-    const out = [];
-    for (let r = 0; r < index.n; r++) {
-      const m = index.meta[r];
-      if (m.person === pid) out.push({ hash: m.hash, faceIdx: m.faceIdx, score: m.score });
-    }
-    return out.sort((x, y) => (y.score || 0) - (x.score || 0));
+    return this._loadIndex().facesOf(id);
   }
 
   // ---- deletion ------------------------------------------------------------
@@ -691,6 +697,12 @@ function dequant(b64) {
   const v = new Float32Array(buf.length);
   for (let i = 0; i < buf.length; i++) { const s = buf[i] << 24 >> 24; v[i] = s / QUANT; }
   return normalize(v); // renormalize so cosine math stays exact
+}
+
+// A face's short edge as a fraction of the frame — how much of the photo it
+// fills, which is what decides whether it crops into a sharp avatar.
+function faceSize(box) {
+  return Array.isArray(box) ? Math.min(box[2], box[3]) : 0;
 }
 
 // `box` is [x, y, w, h] as fractions of the frame; the result is pixels in an

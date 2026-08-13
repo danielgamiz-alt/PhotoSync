@@ -112,6 +112,16 @@ function clusterTests() {
   fresh.rebuild();
   check('index: detached face stays out after re-grouping', fresh.personOf('c', 0) === null);
 
+  // The avatar should be a face big enough to crop well, not merely the one the
+  // detector was most certain about — above ~0.9 that score just means "yes,
+  // a face", and a tiny one makes a blurry avatar.
+  const portraits = new PeopleIndex(opts);
+  portraits.add(emb(0), { hash: 'tiny', faceIdx: 0, score: 0.99, size: 0.03 });
+  portraits.add(emb(0, 0.02), { hash: 'big', faceIdx: 0, score: 0.93, size: 0.45 });
+  portraits.add(emb(0, 0.04), { hash: 'mid', faceIdx: 0, score: 0.95, size: 0.10 });
+  check('index: the avatar prefers a face that fills the frame',
+    portraits.repOf(portraits.personOf('big', 0)).hash === 'big');
+
   const back = PeopleIndex.fromJSON(JSON.parse(JSON.stringify(fresh.toJSON())));
   check('index: JSON round-trip keeps thresholds + corrections',
     back.match === 0.5 && back.minFaces === 3 && back.detached.has('c:0'));
@@ -165,7 +175,13 @@ async function nameStoreTests() {
   // last because they deliberately restructure the two groups.
   const [p1, p2] = store.people({ minSize: 1 }).people.map((p) => p.id);
   check('facestore: facesOfPerson lists the group', store.facesOfPerson(p1).length === 3);
-  const dropped = store.facesOfPerson(p1)[2];
+  // Least typical first: the face furthest from the group's average heads the
+  // list, which is what makes reviewing a big group practical.
+  const ordered = store.facesOfPerson(p1);
+  check('facestore: the group is ordered least-typical first',
+    ordered.every((f, i) => i === 0 || ordered[i - 1].sim <= f.sim),
+    ordered.map((f) => f.sim).join(','));
+  const dropped = ordered[2];
   check('facestore: detachFace drops one face', store.detachFace(dropped.hash, dropped.faceIdx).ok
     && store.facesOfPerson(p1).length === 2
     && !store.hashesForPerson(p1).has(dropped.hash));
