@@ -29,3 +29,6 @@ android/keystore.properties
 android/*.jks
 android/*.keystore
 desktop/src/start-hidden.vbs
+
+# Downloaded (optional) high-accuracy face model - too large for git (>100 MiB)
+desktop/models/buffalo_l/

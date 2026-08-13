@@ -35,7 +35,11 @@ Copy-Item (Join-Path $root "server\src\*") $serverDst -Recurse
 Copy-Item (Join-Path $root "server\package.json") (Join-Path $dist "server\package.json")
 
 $deskDst = Join-Path $dist "desktop"
-foreach ($sub in @("src", "public", "assets")) {
+# "models" carries the bundled face-recognition model pack (buffalo_s, ~16 MB).
+# Without it the packaged app silently disables face search. The optional
+# high-accuracy pack is downloaded to the user's LOCALAPPDATA at runtime, so it
+# never bloats this build.
+foreach ($sub in @("src", "public", "assets", "models")) {
     $d = Join-Path $deskDst $sub
     New-Item -ItemType Directory -Force $d | Out-Null
     Copy-Item (Join-Path $desktop "$sub\*") $d -Recurse

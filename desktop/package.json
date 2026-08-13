@@ -10,7 +10,7 @@
     "stamp-version": "node ../scripts/stamp-version.js",
     "package": "powershell -NoProfile -File build-portable.ps1",
     "installer": "powershell -NoProfile -File build-installer.ps1",
-    "test": "node test/control-test.js && node test/gallery-test.js && node test/single-instance-test.js"
+    "test": "node test/control-test.js && node test/gallery-test.js && node test/face-test.js && node test/single-instance-test.js"
   },
   "dependencies": {
     "heic-decode": "^2.1.0",
@@ -19,6 +19,7 @@
     "thumbhash": "^0.1.1"
   },
   "optionalDependencies": {
+    "onnxruntime-node": "^1.27.0",
     "sharp": "^0.33.5"
   },
   "license": "MIT"

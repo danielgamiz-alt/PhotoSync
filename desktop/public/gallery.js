@@ -9,6 +9,7 @@
   const ACCOUNT_KEY = 'photoserver.galleryAccount.v2';
   let accounts = []; // [{name, count}] across the whole library
   let currentAccount = localStorage.getItem(ACCOUNT_KEY); // null until chosen; 'all' = everyone
+  let currentPerson = null; // { id, count } when filtering the grid by a face, else null
   let renderedSig = '';
   let thumbsAvailable = false;
   const selected = new Set();
@@ -97,7 +98,10 @@
     if (firstLoad) $('galleryLoading').classList.remove('hidden');
 
     let data;
-    const q = currentAccount == null ? '' : `?account=${encodeURIComponent(currentAccount)}`;
+    const params = new URLSearchParams();
+    if (currentAccount != null) params.set('account', currentAccount);
+    if (currentPerson != null) params.set('person', currentPerson.id);
+    const q = params.toString() ? '?' + params.toString() : '';
     try {
       data = await fetch('/api/media' + q).then((r) => r.json());
     } catch {
@@ -138,6 +142,7 @@
     renderAccountSelector();
     renderGallery();
     updateSelBar();
+    refreshPeople(); // keep the face-search bar's visibility current (throttled)
   }
 
   function renderAccountSelector() {
@@ -165,6 +170,280 @@
     renderedSig = ''; // force re-render for the new account
     loadMedia();
   };
+
+  // ---- face search ---------------------------------------------------------
+  // The search bar filters the most common faces the server found. Typing a
+  // name narrows to people you've named; picking a face filters the grid to
+  // that person — and lets you give them a name. The whole feature stays hidden
+  // unless the server reports faces are available.
+  const DEFAULT_FACE_LIMIT = 12;
+  let peopleTotal = 0; // people matching the current view (all, or a name query)
+  let lastPeopleFetch = 0;
+  let panelExpanded = false; // "See all" toggled
+  let lastRendered = []; // people currently shown in the row (for Enter / lookup)
+  let panelReq = 0; // monotonic token so out-of-order fetches can't render stale rows
+
+  async function fetchPeople(limit, q) {
+    try {
+      const qs = `limit=${limit}` + (q ? `&q=${encodeURIComponent(q)}` : '');
+      return await fetch(`/api/people?${qs}`).then((r) => r.json());
+    } catch {
+      return { available: false, people: [], total: 0 };
+    }
+  }
+
+  const searchQuery = () => $('searchInput').value.trim();
+
+  // Keep the search bar's visibility in sync with what the server has found so
+  // far (the background scan discovers people over time). Throttled — this is
+  // called from the media poll loop.
+  async function refreshPeople(force) {
+    const now = Date.now();
+    if (!force && now - lastPeopleFetch < 10000) return;
+    lastPeopleFetch = now;
+    const data = await fetchPeople(DEFAULT_FACE_LIMIT);
+    const show = data.available && data.people.length > 0;
+    $('searchWrap').classList.toggle('hidden', !show);
+    if (!show) closeFacePanel();
+    else if (!$('facePanel').classList.contains('hidden')) loadPanel(); // token-guarded
+  }
+
+  const nameLabel = (p) =>
+    p.name ? escapeHtml(p.name) : `${p.count} photo${p.count === 1 ? '' : 's'}`;
+
+  function renderFaceRow(list) {
+    lastRendered = list;
+    const row = $('faceRow');
+    row.innerHTML = list
+      .map(
+        (p) => `<button class="face-chip" data-person="${p.id}" title="${escapeHtml(p.name || '')}">
+          <img src="/media/face?person=${p.id}" alt="" loading="lazy" />
+          <span class="face-chip-label${p.name ? ' named' : ''}">${nameLabel(p)}</span>
+        </button>`
+      )
+      .join('');
+    const querying = !!searchQuery();
+    $('faceNoMatch').classList.toggle('hidden', !(querying && list.length === 0));
+    // "See all" only makes sense in the unfiltered view with more to show.
+    $('faceSeeAll').classList.toggle('hidden', querying || panelExpanded || peopleTotal <= list.length);
+    $('facePanelHead').textContent = querying ? 'Matching people' : 'People';
+  }
+
+  // Load the panel for the current search box contents (empty → common faces).
+  // Token-guarded: if a newer load started while this fetch was in flight, drop
+  // this (now-stale) result so fast typing can't leave the wrong row showing.
+  async function loadPanel(limit) {
+    const my = ++panelReq;
+    const q = searchQuery();
+    const data = await fetchPeople(limit || DEFAULT_FACE_LIMIT, q);
+    if (my !== panelReq) return;
+    peopleTotal = data.total || 0;
+    renderFaceRow(data.people);
+  }
+
+  function openFacePanel() {
+    $('facePanel').classList.remove('hidden');
+    panelExpanded = false;
+    $('facePanel').classList.remove('expanded');
+    loadPanel();
+  }
+
+  function closeFacePanel() {
+    $('facePanel').classList.add('hidden');
+  }
+
+  function selectPerson(p) {
+    currentPerson = p;
+    closeFacePanel();
+    closePersonEdit(); // the previous person's faces don't belong to this one
+    selected.clear();
+    // Searching for a person means "find this human", not "find this human in
+    // one account" — and the account picker defaults to a single account, so a
+    // face that appears in both showed only part of its photos. Switch to
+    // everyone, visibly, so the picker still says what is being shown.
+    if (currentAccount !== 'all') {
+      currentAccount = 'all';
+      localStorage.setItem(ACCOUNT_KEY, currentAccount);
+    }
+    // Show the active-filter chip with this person's avatar + name field.
+    $('faceFilter').classList.remove('hidden');
+    $('faceFilterAvatar').src = `/media/face?person=${p.id}`;
+    $('personNameInput').value = p.name || '';
+    $('personNameHint').textContent = '';
+    $('searchBar').classList.add('active');
+    $('searchInput').value = '';
+    renderedSig = ''; // force a re-render for the filtered set
+    loadMedia();
+  }
+
+  function clearPerson() {
+    if (!currentPerson) return;
+    currentPerson = null;
+    $('faceFilter').classList.add('hidden');
+    closePersonEdit();
+    $('searchBar').classList.remove('active');
+    selected.clear();
+    renderedSig = '';
+    loadMedia();
+  }
+
+  // ---- fixing a group ------------------------------------------------------
+  // Two corrections, mirroring the two mistakes grouping can make: a face that
+  // isn't this person (remove it) and one person split across two groups (join
+  // them). Both are remembered against the faces themselves, so they survive the
+  // background re-grouping that runs as the library grows.
+
+  function closePersonEdit() {
+    $('personEdit').classList.add('hidden');
+    $('personEditHint').textContent = '';
+  }
+
+  async function loadPersonEdit() {
+    if (!currentPerson) return;
+    const hint = $('personEditHint');
+    hint.textContent = 'Loading…';
+    try {
+      const [mine, others] = await Promise.all([
+        fetch(`/api/people/faces?person=${currentPerson.id}&limit=60`).then((r) => r.json()),
+        fetch('/api/people?limit=60').then((r) => r.json()),
+      ]);
+      $('personFaces').innerHTML = (mine.faces || []).map((f) => `
+        <button class="face-strip-item" data-hash="${escapeHtml(f.hash)}" data-face="${f.faceIdx}" title="Remove this face from the group">
+          <img src="/media/face?hash=${encodeURIComponent(f.hash)}&faceIdx=${f.faceIdx}" alt="" loading="lazy" />
+          <span class="face-strip-x" aria-hidden="true">✕</span>
+        </button>`).join('');
+      const candidates = (others.people || []).filter((p) => p.id !== currentPerson.id);
+      $('personMergeRow').innerHTML = candidates.map((p) => `
+        <button class="face-strip-item" data-merge="${p.id}" title="${escapeHtml(p.name || 'Unnamed')} — ${p.count} photos">
+          <img src="/media/face?person=${p.id}" alt="" loading="lazy" />
+          <span class="face-strip-label">${escapeHtml(p.name || `${p.count}`)}</span>
+        </button>`).join('');
+      $('personMergeEmpty').classList.toggle('hidden', candidates.length > 0);
+      hint.textContent = `${mine.total} face${mine.total === 1 ? '' : 's'} in this group`;
+    } catch {
+      hint.textContent = "Couldn't load this group";
+    }
+  }
+
+  $('personFixBtn').onclick = () => {
+    const panel = $('personEdit');
+    if (panel.classList.contains('hidden')) { panel.classList.remove('hidden'); loadPersonEdit(); }
+    else closePersonEdit();
+  };
+
+  $('personFaces').onclick = async (e) => {
+    const item = e.target.closest('.face-strip-item');
+    if (!item || !currentPerson) return;
+    item.disabled = true;
+    try {
+      await fetch('/api/people/remove-face', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ hash: item.getAttribute('data-hash'), faceIdx: Number(item.getAttribute('data-face')) }),
+      });
+      lastPeopleFetch = 0;
+      renderedSig = '';
+      await Promise.all([loadPersonEdit(), loadMedia()]);
+    } catch {
+      item.disabled = false;
+      $('personEditHint').textContent = "Couldn't remove that face";
+    }
+  };
+
+  // Merging can't be undone, so the chip asks for a second click first.
+  let pendingMerge = null;
+  $('personMergeRow').onclick = async (e) => {
+    const item = e.target.closest('.face-strip-item');
+    if (!item || !currentPerson) return;
+    const id = Number(item.getAttribute('data-merge'));
+    if (pendingMerge !== id) {
+      pendingMerge = id;
+      $('personMergeRow').querySelectorAll('.face-strip-item').forEach((el) => el.classList.remove('confirming'));
+      item.classList.add('confirming');
+      $('personEditHint').textContent = 'Click again to join these two groups.';
+      return;
+    }
+    pendingMerge = null;
+    try {
+      const r = await fetch('/api/people/merge', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ person: id, into: currentPerson.id }),
+      }).then((res) => res.json());
+      if (r.person) currentPerson = { ...currentPerson, id: r.person };
+      lastPeopleFetch = 0;
+      renderedSig = '';
+      $('faceFilterAvatar').src = `/media/face?person=${currentPerson.id}&t=${Date.now()}`;
+      await Promise.all([loadPersonEdit(), loadMedia()]);
+      $('personEditHint').textContent = 'Groups joined ✓';
+    } catch {
+      $('personEditHint').textContent = "Couldn't join those groups";
+    }
+  };
+
+  async function savePersonName() {
+    if (!currentPerson) return;
+    const name = $('personNameInput').value.trim();
+    $('personNameHint').textContent = 'Saving…';
+    try {
+      const r = await fetch('/api/people/name', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ person: currentPerson.id, name }),
+      }).then((res) => res.json());
+      currentPerson.name = r.name || null;
+      $('personNameHint').textContent = r.name ? 'Saved ✓' : 'Name cleared';
+      lastPeopleFetch = 0; // let the next poll refresh labels
+    } catch {
+      $('personNameHint').textContent = "Couldn't save";
+    }
+  }
+
+  // Open + live-filter as the user types; debounced so we don't spam the server.
+  let searchDebounce = null;
+  $('searchInput').addEventListener('focus', () => {
+    if ($('facePanel').classList.contains('hidden')) openFacePanel();
+  });
+  $('searchInput').addEventListener('input', () => {
+    if ($('facePanel').classList.contains('hidden')) $('facePanel').classList.remove('hidden');
+    panelExpanded = false;
+    clearTimeout(searchDebounce);
+    searchDebounce = setTimeout(() => loadPanel(searchQuery() ? 100 : DEFAULT_FACE_LIMIT), 180);
+  });
+  $('searchInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && lastRendered.length) {
+      e.preventDefault();
+      selectPerson(lastRendered[0]); // top match
+    } else if (e.key === 'Escape') {
+      closeFacePanel();
+      $('searchInput').blur();
+    }
+  });
+
+  $('faceFilterClear').onclick = clearPerson;
+  $('personNameSave').onclick = savePersonName;
+  $('personNameInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); savePersonName(); }
+  });
+
+  $('faceRow').onclick = (e) => {
+    const chip = e.target.closest('.face-chip');
+    if (!chip) return;
+    const id = Number(chip.getAttribute('data-person'));
+    const p = lastRendered.find((x) => x.id === id) || { id, count: 0, name: null };
+    selectPerson(p);
+  };
+
+  $('faceSeeAll').onclick = async () => {
+    panelExpanded = true;
+    $('facePanel').classList.add('expanded');
+    await loadPanel(200);
+  };
+
+  // Close the panel when clicking outside the search area.
+  document.addEventListener('click', (e) => {
+    if (!$('searchWrap').contains(e.target)) closeFacePanel();
+  });
 
   function renderGallery() {
     const sig = media.map((m) => m.hash).join('|');

@@ -65,6 +65,21 @@ function isHeic(name) {
 //   VIEW_SIZES  → inside-fit, full aspect — the full-screen viewer
 const THUMB_SIZES = [256, 512];
 const VIEW_SIZES = [1024, 2048];
+// Full-frame (inside-fit, aspect-preserved) derivative used as the input to
+// face detection. Deliberately NOT the cover-cropped grid thumbnail — cropping
+// silently drops faces near the edges and in group shots. Going through the
+// normal render path means HEIC is handled by the WASM decoder like everything
+// else, so faces in iPhone HEICs are found too.
+//
+// 1440 (matching Immich's preview size) rather than the detector's own 640: the
+// detector gets a downscaled copy anyway, but the recognizer crops a 112x112 face
+// out of THIS image, and at 640 most faces in a phone photo are smaller than that
+// and get upscaled into blur. Quality 90 for the same reason — compression
+// artifacts at face scale are exactly what confuses the recognizer. The file is
+// deleted once a photo's faces have been embedded (see face-store.js), so this
+// size costs scan-time disk, not a permanent cache.
+const FACE_INPUT_SIZE = 1440;
+const FACE_INPUT_QUALITY = 90;
 const DEFAULT_THUMB = THUMB_SIZES[0]; // warmed up ahead of time; grid 1× baseline
 const DEFAULT_VIEW = VIEW_SIZES[VIEW_SIZES.length - 1];
 
@@ -105,6 +120,58 @@ class Thumbnailer {
 
   _viewPath(hash, size) {
     return path.join(this.getRoot(), THUMB_DIR, `${hash}-v${size}.webp`);
+  }
+
+  _facePath(hash) {
+    return path.join(this.getRoot(), THUMB_DIR, `${hash}-fd.webp`);
+  }
+
+  /**
+   * Returns a path to a cached full-frame (inside-fit) WebP for face detection,
+   * generating it on first request. Unlike the grid thumbnail this preserves
+   * the whole frame so no faces are cropped away, and it routes through the same
+   * render/HEIC path so every format works. Returns null when it can't be made
+   * (no sharp, a video, or a decode failure).
+   */
+  async faceInput(hash, absSource, type) {
+    if (!sharp || type === 'video') return null;
+    const out = this._facePath(hash);
+    if (fs.existsSync(out)) return out;
+    const job = { out, resize: { width: FACE_INPUT_SIZE, height: FACE_INPUT_SIZE, fit: 'inside', withoutEnlargement: true }, webp: { quality: FACE_INPUT_QUALITY } };
+    // NOT urgent: this is background work, and marking it urgent made the face
+    // scan look like an active gallery to the "back off while the user browses"
+    // check — so it throttled itself (and the thumbnail warmup) after every
+    // single photo. Measured at ~3x the scan time.
+    const ok = await this._render(hash, absSource, [job], false);
+    return ok && fs.existsSync(out) ? out : null;
+  }
+
+  /** Drop the face-detection derivative once its faces have been embedded. */
+  async dropFaceInput(hash) {
+    await fsp.unlink(this._facePath(hash)).catch(() => {});
+  }
+
+  /**
+   * Delete any face-detection derivatives still on disk. They're consumed
+   * immediately after being made, so anything left is a leftover — from a scan
+   * that was interrupted, or a file that was momentarily locked when the scan
+   * tried to remove it. Called at the end of a face scan so the cache doesn't
+   * accumulate 1440px renders of the whole library.
+   */
+  async sweepFaceInputs() {
+    const dir = path.join(this.getRoot(), THUMB_DIR);
+    let names;
+    try {
+      names = await fsp.readdir(dir);
+    } catch {
+      return 0;
+    }
+    let removed = 0;
+    for (const name of names) {
+      if (!name.endsWith('-fd.webp')) continue;
+      try { await fsp.unlink(path.join(dir, name)); removed++; } catch { /* still busy — next time */ }
+    }
+    return removed;
   }
 
   // ---- derivative specs ----------------------------------------------------
@@ -502,6 +569,13 @@ class Thumbnailer {
     this._warmupAbort = true;
   }
 
+  /** True if the gallery requested an on-demand render within `withinMs` — the
+   *  shared "user is actively looking" signal other background passes (e.g. the
+   *  face scan) use to back off so they never compete with on-screen tiles. */
+  recentlyActive(withinMs = 1500) {
+    return Date.now() - this._lastUrgentAt < withinMs;
+  }
+
   /**
    * One-time migration cleanup: the derivative cache used to be JPEG and is now
    * all WebP. Delete any leftover .jpg/.jpeg files in the cache dir so switching
@@ -530,6 +604,7 @@ class Thumbnailer {
       ...THUMB_SIZES.map((s) => this._thumbPath(hash, s)),
       ...VIEW_SIZES.map((s) => this._viewPath(hash, s)),
       this._blurPath(hash),
+      this._facePath(hash),
       // Legacy fixed-size cache files from before responsive variants.
       path.join(dir, `${hash}.jpg`),
       path.join(dir, `${hash}-view.jpg`),

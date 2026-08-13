@@ -78,7 +78,15 @@ async function route(req, res, deps) {
     // account=<name> → just that account; account=all → everyone (dupes kept);
     // omitted → everyone (the client then picks a default account).
     const account = url.searchParams.get('account') || '';
-    const filtered = account && account !== 'all' ? all.filter((m) => m.user === account) : all;
+    let filtered = account && account !== 'all' ? all.filter((m) => m.user === account) : all;
+
+    // person=<clusterId> → only photos containing that face. Applied on top of
+    // the account filter so "Alex's photos of Grandma" works.
+    const person = url.searchParams.get('person');
+    if (person && deps.faceStore && deps.faceStore.available) {
+      const hashes = deps.faceStore.hashesForPerson(person);
+      filtered = filtered.filter((m) => hashes.has(m.hash));
+    }
 
     // Attach each item's ThumbHash (when computed) so the client can paint an
     // instant placeholder with no extra request. `th` is omitted when absent so
@@ -97,6 +105,77 @@ async function route(req, res, deps) {
   if (p === '/api/media/version' && req.method === 'GET') {
     const storage = deps.getStorage();
     return sendJson(res, 200, { rev: storage ? storage.rev : 0, count: storage ? storage.count() : 0 });
+  }
+
+  // The most common faces, for the search panel. Empty when face recognition
+  // isn't available (deps missing) — the client hides the search UI in that
+  // case. `total` lets the client show a "see all" affordance (Phase 2).
+  if (p === '/api/people' && req.method === 'GET') {
+    if (!deps.faceStore || !deps.faceStore.available) {
+      return sendJson(res, 200, { available: false, people: [], total: 0 });
+    }
+    const limit = parseInt(url.searchParams.get('limit') || '12', 10) || 12;
+    // q=<text> → named people matching the text (how a typed name finds a
+    // person); omitted → the most common faces by photo count.
+    const q = url.searchParams.get('q') || '';
+    const { people, total } = deps.faceStore.people({ limit, q });
+    return sendJson(res, 200, { available: true, people, total });
+  }
+
+  // Name (or, with an empty name, un-name) a person so they're searchable by
+  // name and labelled in the gallery.
+  if (p === '/api/people/name' && req.method === 'POST') {
+    if (!deps.faceStore || !deps.faceStore.available) return sendJson(res, 404, { error: 'unavailable' });
+    const body = await readJson(req);
+    if (body.person === undefined || body.person === null) throw httpError(400, 'person required');
+    const result = deps.faceStore.setName(body.person, typeof body.name === 'string' ? body.name : '');
+    if (!result.ok) throw httpError(404, 'person not found');
+    return sendJson(res, 200, result);
+  }
+
+  // Every face grouped under a person, so the UI can show what it decided and
+  // let the user pull out the ones that aren't them.
+  if (p === '/api/people/faces' && req.method === 'GET') {
+    if (!deps.faceStore || !deps.faceStore.available) return sendJson(res, 404, { error: 'unavailable' });
+    const person = url.searchParams.get('person');
+    if (!person) throw httpError(400, 'person required');
+    const limit = parseInt(url.searchParams.get('limit') || '60', 10) || 60;
+    const faces = deps.faceStore.facesOfPerson(person);
+    return sendJson(res, 200, { person: Number(person), total: faces.length, faces: faces.slice(0, limit) });
+  }
+
+  // Declare two people to be one. Grouping errs towards splitting someone rather
+  // than mixing two people together, so this is how a split gets repaired.
+  if (p === '/api/people/merge' && req.method === 'POST') {
+    if (!deps.faceStore || !deps.faceStore.available) return sendJson(res, 404, { error: 'unavailable' });
+    const body = await readJson(req);
+    if (body.person == null || body.into == null) throw httpError(400, 'person and into required');
+    const result = deps.faceStore.mergePeople(body.into, body.person);
+    if (!result.ok) throw httpError(404, 'person not found');
+    return sendJson(res, 200, result);
+  }
+
+  // "That isn't them" — drop one face from the person it was put in.
+  if (p === '/api/people/remove-face' && req.method === 'POST') {
+    if (!deps.faceStore || !deps.faceStore.available) return sendJson(res, 404, { error: 'unavailable' });
+    const body = await readJson(req);
+    if (!body.hash || body.faceIdx == null) throw httpError(400, 'hash and faceIdx required');
+    const result = deps.faceStore.detachFace(body.hash, body.faceIdx);
+    if (!result.ok) throw httpError(404, 'face not found');
+    return sendJson(res, 200, result);
+  }
+
+  // A person's avatar crop (square WebP), generated on first request. With
+  // hash+faceIdx instead of person, the crop of one specific face — that's what
+  // the "is this them?" list shows.
+  if (p === '/media/face' && req.method === 'GET') {
+    if (!deps.faceStore || !deps.faceStore.available) return sendJson(res, 404, { error: 'unavailable' });
+    const hash = url.searchParams.get('hash');
+    const crop = hash
+      ? await deps.faceStore.faceCrop(hash, parseInt(url.searchParams.get('faceIdx') || '0', 10) || 0)
+      : await deps.faceStore.avatar(url.searchParams.get('person'));
+    if (!crop) return sendJson(res, 404, { error: 'no avatar' });
+    return serveFile(req, res, crop, mimeFor(crop));
   }
 
   if (p === '/media/thumb' && req.method === 'GET') {
@@ -272,6 +351,23 @@ async function route(req, res, deps) {
   if (p === '/api/notifications' && req.method === 'POST') {
     const body = await readJson(req);
     return sendJson(res, 200, await deps.setNotifications(!!body.enabled));
+  }
+
+  if (p === '/api/face-model' && req.method === 'POST') {
+    const body = await readJson(req);
+    if (typeof body.pack !== 'string') throw httpError(400, 'pack required');
+    return sendJson(res, 200, await deps.setFaceModel(body.pack));
+  }
+
+  if (p === '/api/face-pace' && req.method === 'POST') {
+    const body = await readJson(req);
+    return sendJson(res, 200, await deps.setFacePace(typeof body.pace === 'string' ? body.pace : 'gentle'));
+  }
+
+  // Temporarily run the in-progress face scan flat out, until it catches up.
+  if (p === '/api/face-boost' && req.method === 'POST') {
+    if (!deps.boostFaceScan) return sendJson(res, 404, { error: 'unavailable' });
+    return sendJson(res, 200, await deps.boostFaceScan());
   }
 
   if (p === '/api/open-folder' && req.method === 'POST') {

@@ -8,10 +8,12 @@ const { exec, spawn } = require('child_process');
 
 const { load, save, CONFIG_FILE } = require('../../server/src/config');
 const { PhotoServer } = require('../../server/src/server');
-const { Storage } = require('../../server/src/storage');
+const { Storage, isVideoName } = require('../../server/src/storage');
 const { ActivityLog } = require('./activity-log');
 const { Notifier } = require('./notifications');
 const { Thumbnailer } = require('./gallery-store');
+const { FaceStore } = require('./face-store');
+const faceModels = require('./face-models');
 const { TrashStore } = require('./trash-store');
 const { startControlServer } = require('./control-server');
 const { createTray } = require('./tray');
@@ -131,6 +133,73 @@ async function main() {
   const activityLog = new ActivityLog();
   const notifier = new Notifier(prefs.notificationsEnabled !== false);
   const thumbnailer = new Thumbnailer(() => storage.root);
+  // Face recognition (optional): detects + clusters faces so the gallery can be
+  // searched by person. Disables itself cleanly if its ML deps aren't installed.
+  // `facePace` (gentle/balanced/faster) controls how much CPU the background
+  // scan uses; default gentle so it sips CPU.
+  // Set while the user has asked to hurry a catch-up scan along; cleared as soon
+  // as that scan finishes, so the boost never quietly becomes the new normal.
+  let facePaceBoost = null;
+  const faceStore = new FaceStore(() => storage.root, thumbnailer, {
+    getPace: () => facePaceBoost || prefs.facePace || 'gentle',
+    getPack: () => prefs.facePack || faceModels.DEFAULT_PACK,
+    // Face crops are cut from a re-rendered copy of the photo, so the store needs
+    // to be able to find one by hash.
+    getMedia: (hash) => {
+      const byUser = storage.index[hash];
+      const entry = byUser && Object.values(byUser)[0];
+      if (!entry) return null;
+      return { path: entry.path, type: isVideoName(entry.path) ? 'video' : 'image' };
+    },
+  });
+  // Progress/errors for an in-flight high-accuracy model download.
+  let faceModelDownload = null;
+
+  /**
+   * Run the background face scan, dropping any speed boost when it finishes so
+   * the app goes back to sipping CPU on its own.
+   */
+  function startFaceScan(items) {
+    return faceStore.warmUp(items)
+      .catch(() => {})
+      .finally(() => {
+        if (!facePaceBoost) return;
+        facePaceBoost = null;
+        activityLog.add('info', 'Face scan finished - back to gentle background processing');
+      });
+  }
+
+  /**
+   * Make sure the selected face model is present before a scan starts.
+   *
+   * The default pack is the high-accuracy one, which is a download rather than a
+   * bundled file — the bundled model cannot reliably tell similar-looking family
+   * members apart, so shipping it as the default would mean most people never see
+   * the feature work properly. Failure is not fatal: face search falls back to
+   * the bundled pack, and the next launch tries the download again.
+   */
+  async function ensureFaceModel() {
+    const wanted = prefs.facePack || faceModels.DEFAULT_PACK;
+    if (!faceStore.runtimeAvailable || faceModels.isInstalled(wanted)) return;
+    // Nothing to recognise yet — don't spend the user's bandwidth on a fresh
+    // install with an empty library; the next launch with photos will fetch it.
+    if (!storage.list().some((m) => m.type !== 'video')) return;
+    const pack = faceModels.get(wanted);
+    if (!pack.download) return;
+    faceModelDownload = { pack: pack.id, state: 'downloading', percent: 0 };
+    activityLog.add('info', `Downloading the ${pack.label} face model (one time, ~${Math.round(pack.approxBytes / 1e6)} MB)...`);
+    const res = await faceModels.ensure(pack.id, (p) => {
+      faceModelDownload = { pack: pack.id, state: 'downloading', percent: p.percent };
+    });
+    if (!res.ok) {
+      faceModelDownload = { pack: pack.id, state: 'error', error: res.error };
+      activityLog.add('error', `Face model download failed (using the basic model for now): ${res.error}`);
+      return;
+    }
+    faceModelDownload = { pack: pack.id, state: 'ready', percent: 100 };
+    activityLog.add('info', `${pack.label} face model installed`);
+    await faceStore.reload();
+  }
   const trashStore = new TrashStore(() => storage.root);
   await trashStore.init(); // loads + purges items past the 30-day window
 
@@ -166,6 +235,9 @@ async function main() {
 
   // Kick off background thumbnail warmup (non-blocking).
   thumbnailer.warmUp(storage.list()).catch(() => {});
+  // …and the face scan (detect + group). No-op if the ML deps are absent; it
+  // yields to on-screen thumbnails so it never competes with active browsing.
+  ensureFaceModel().finally(() => { startFaceScan(storage.list()); });
 
   let storedBatch = 0;
   let storedTimer = null;
@@ -173,7 +245,10 @@ async function main() {
     lastUploadAt = Date.now();
     mirrorCopy(rel); // also copy to the second drive, if configured
     // Warm up the new file's thumbnail + blur in the background.
-    thumbnailer.warmUp([storage.get(hash) ? { ...storage.get(hash), hash, path: rel } : { hash, path: rel, type: 'image' }]).catch(() => {});
+    const warmItem = storage.get(hash) ? { ...storage.get(hash), hash, path: rel } : { hash, path: rel, type: 'image' };
+    thumbnailer.warmUp([warmItem]).catch(() => {});
+    // Detect + cluster the new file's faces too, so search stays current.
+    faceStore.warmUp([warmItem]).catch(() => {});
     storedBatch++;
     syncTrayThrottled();
     clearTimeout(storedTimer);
@@ -309,6 +384,13 @@ async function main() {
       lastUploadAt,
       trashCount: trashStore.count(),
       mirror: mirrorStatus(),
+      faceSearch: faceStore.available,
+      facePace: prefs.facePace || 'gentle',
+      faceModel: { ...faceStore.describe(), download: faceModelDownload },
+      faceScan: {
+        ...faceStore.progress(storage.list().filter((m) => m.type !== 'video').length),
+        boosted: facePaceBoost != null,
+      },
     };
   }
 
@@ -350,6 +432,8 @@ async function main() {
       /* ignore */
     }
     thumbnailer.cancelWarmUp();
+    faceStore.cancelWarmUp();
+    await faceStore.dispose().catch(() => {}); // stop the face worker pool
     await thumbnailer.dispose().catch(() => {}); // stop the HEIC worker thread
     if (tray) tray.kill();
     process.exit(0);
@@ -379,10 +463,12 @@ async function main() {
       persistConfig();
       // Re-point the shared storage at the new folder (gallery + uploader).
       thumbnailer.cancelWarmUp();
+      faceStore.cancelWarmUp();
       storage = new Storage(config.storagePath);
       await storage.init();
       photoServer.storage = storage;
       thumbnailer.warmUp(storage.list()).catch(() => {});
+      startFaceScan(storage.list());
       activityLog.add('info', `Storage folder set to ${config.storagePath}`);
       if (photoServer.running) await safeRestart();
       return getStatus();
@@ -390,6 +476,7 @@ async function main() {
     pickFolder: () => pickFolder(config.storagePath),
     getStorage: () => storage,
     thumbnailer,
+    faceStore,
     // Delete = move to the recycle bin (restorable for 30 days).
     async deleteMedia(hashes) {
       const all = storage.list();
@@ -405,6 +492,7 @@ async function main() {
         }
         await storage.remove(h); // index cleanup; files are already in .trash
         await thumbnailer.forget(h);
+        await faceStore.forget(h); // drop its faces + avatars from search
         trashed++;
       }
       if (trashed > 0) {
@@ -429,6 +517,9 @@ async function main() {
             filename: e.name, takenAt: e.takenAt, username: e.user,
           });
           await thumbnailer.forget(e.hash);
+          await faceStore.forget(e.hash); // clear stale face data before re-scan
+          const back = storage.get(e.hash);
+          if (back) faceStore.warmUp([{ ...back, hash: e.hash }]).catch(() => {});
           await trashStore.deleteForever(id);
           restored++;
         } catch (err) {
@@ -507,6 +598,71 @@ async function main() {
       notifier.enabled = enabled;
       prefs.notificationsEnabled = enabled;
       savePrefs(prefs);
+      return getStatus();
+    },
+    // Switch the face-recognition model pack. The high-accuracy pack is too
+    // large to ship, so it's downloaded (verified) on first use. Switching
+    // invalidates every stored embedding — the two models' vectors aren't
+    // comparable — so the library is re-scanned afterwards.
+    async setFaceModel(packId) {
+      const pack = faceModels.get(packId);
+      if (faceModelDownload && faceModelDownload.state === 'downloading') {
+        return { ...(await getStatus()), busy: true };
+      }
+      if (!faceModels.isInstalled(pack.id)) {
+        faceModelDownload = { pack: pack.id, state: 'downloading', percent: 0 };
+        activityLog.add('info', `Downloading ${pack.label} face model...`);
+        // Download in the background so the dashboard stays responsive; the
+        // status endpoint reports progress.
+        (async () => {
+          const res = await faceModels.ensure(pack.id, (p) => {
+            faceModelDownload = { pack: pack.id, state: 'downloading', percent: p.percent };
+          });
+          if (!res.ok) {
+            faceModelDownload = { pack: pack.id, state: 'error', error: res.error };
+            activityLog.add('error', `Face model download failed: ${res.error}`);
+            return;
+          }
+          faceModelDownload = { pack: pack.id, state: 'ready', percent: 100 };
+          prefs.facePack = pack.id;
+          savePrefs(prefs);
+          activityLog.add('info', `${pack.label} face model installed - re-scanning faces`);
+          await faceStore.reload();
+          startFaceScan(storage.list());
+        })().catch((e) => {
+          faceModelDownload = { pack: pack.id, state: 'error', error: String(e.message || e) };
+        });
+        return getStatus();
+      }
+      if ((prefs.facePack || faceModels.DEFAULT_PACK) !== pack.id) {
+        prefs.facePack = pack.id;
+        savePrefs(prefs);
+        activityLog.add('info', `Face recognition set to ${pack.label} - re-scanning faces`);
+        await faceStore.reload();
+        startFaceScan(storage.list());
+      }
+      faceModelDownload = null;
+      return getStatus();
+    },
+    // How hard the background face scan works (gentle/balanced/faster). Takes
+    // effect immediately for pacing; more workers spin up on the next scan.
+    async setFacePace(pace) {
+      const allowed = ['gentle', 'balanced', 'faster'];
+      prefs.facePace = allowed.includes(pace) ? pace : 'gentle';
+      savePrefs(prefs);
+      return getStatus();
+    },
+    /**
+     * Hurry the current catch-up scan along without changing the saved
+     * preference — switching models forces every photo to be looked at again, and
+     * at gentle pace that takes a long while on a big library. The boost lasts
+     * only until this scan finishes.
+     */
+    async boostFaceScan() {
+      if (faceStore.progress().scanning) {
+        facePaceBoost = 'faster';
+        activityLog.add('info', 'Speeding up the face scan until it catches up');
+      }
       return getStatus();
     },
     openFolder,

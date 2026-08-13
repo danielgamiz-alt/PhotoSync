@@ -60,6 +60,51 @@
 
     <!-- ================= PHOTOS ================= -->
     <section id="galleryView">
+      <!-- Face search: a search bar that drops down a row of the most common
+           faces. Hidden entirely unless the server has face recognition and has
+           found people. -->
+      <div id="searchWrap" class="search-wrap hidden">
+        <div id="searchBar" class="search-bar">
+          <svg class="search-ic" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14z"/></svg>
+          <input id="searchInput" class="search-input" type="text" placeholder="Search people by name" autocomplete="off" spellcheck="false" aria-label="Search people by name" />
+        </div>
+        <div id="facePanel" class="face-panel hidden" role="menu">
+          <div id="facePanelHead" class="face-panel-head">People</div>
+          <div id="faceRow" class="face-row"></div>
+          <p id="faceNoMatch" class="muted small face-no-match hidden">No one by that name yet. Pick a face below to add a name.</p>
+          <button id="faceSeeAll" class="face-see-all hidden">See all</button>
+        </div>
+      </div>
+
+      <!-- Active person filter chip (shown while filtering the grid by a face).
+           Doubles as the place to name / rename that person. -->
+      <div id="faceFilter" class="face-filter hidden">
+        <span class="muted small">Showing</span>
+        <img id="faceFilterAvatar" class="face-filter-avatar" alt="" />
+        <input id="personNameInput" class="person-name-input" type="text" placeholder="Add a name" autocomplete="off" spellcheck="false" maxlength="80" aria-label="Name this person" />
+        <button id="personNameSave" class="btn btn-sm">Save</button>
+        <span id="personNameHint" class="muted small"></span>
+        <span class="gallery-bar-spacer"></span>
+        <button id="personFixBtn" class="btn btn-ghost btn-sm" title="Remove a face that isn't them, or join this group with another">Fix grouping</button>
+        <button id="faceFilterClear" class="btn btn-ghost btn-sm" title="Clear person filter">✕ Clear</button>
+      </div>
+
+      <!-- Corrections for the active person. Grouping deliberately prefers to
+           split someone in two over mixing two people together, so the repairs it
+           needs are "join these two groups" and "that face isn't them". -->
+      <div id="personEdit" class="person-edit hidden">
+        <div class="person-edit-sec">
+          <div class="person-edit-head">Faces in this group <span class="muted small">— least typical first, so click any that aren't them to remove</span></div>
+          <div id="personFaces" class="face-strip"></div>
+        </div>
+        <div class="person-edit-sec">
+          <div class="person-edit-head">Same person as… <span class="muted small">— joins the two groups into one</span></div>
+          <div id="personMergeRow" class="face-strip"></div>
+          <p id="personMergeEmpty" class="muted small hidden">No other people found yet.</p>
+        </div>
+        <p id="personEditHint" class="muted small"></p>
+      </div>
+
       <div id="galleryBar" class="gallery-bar hidden">
         <span id="acctPicker" class="acct-picker hidden">
           <span class="muted small">Showing</span>
@@ -190,6 +235,34 @@
         <p id="notifyUnavailable" class="muted small hidden">Notifications need the <code>node-notifier</code> package.</p>
         <hr />
         <p class="muted small">PhotoSync Server <span id="appVersion"></span></p>
+      </div>
+
+      <!-- Face search -->
+      <div id="faceCard" class="card hidden">
+        <h2>Face search</h2>
+        <p class="muted small">Faces are detected and grouped on this PC so you can search photos by person. Nothing leaves your computer.</p>
+        <label class="field">
+          <span>Recognition accuracy</span>
+          <select id="faceModel" class="acct-select">
+            <option value="buffalo_l">High accuracy — recommended (one-time ~275 MB download)</option>
+            <option value="buffalo_s">Basic — included, but often mixes up similar-looking people</option>
+          </select>
+        </label>
+        <p id="faceModelHint" class="muted small"></p>
+        <label class="field">
+          <span>Background processing speed</span>
+          <select id="facePace" class="acct-select">
+            <option value="gentle">Gentle — barely uses the PC (slowest)</option>
+            <option value="balanced">Balanced</option>
+            <option value="faster">Faster — uses more CPU</option>
+          </select>
+        </label>
+        <p class="muted small">Faces are processed quietly in the background and it pauses while you browse. The first run over a large library can take a while; it only ever processes each photo once.</p>
+        <p id="faceRescanNote" class="muted small hidden">
+          <strong id="faceRescanCount"></strong>
+          <button id="faceRescanFast" class="btn btn-sm">Speed this up</button>
+          <span id="faceRescanHint"></span>
+        </p>
       </div>
 
       <!-- Activity -->

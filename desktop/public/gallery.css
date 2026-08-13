@@ -225,3 +225,107 @@
 /* Replace the native scrollbar with the rail while it's active. */
 body.has-scrubber main { scrollbar-width: none; }
 body.has-scrubber main::-webkit-scrollbar { width: 0; height: 0; }
+
+/* ---- face search ---- */
+.search-wrap { position: relative; padding: 12px 4px 0; max-width: 460px; }
+.search-bar {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 10px 16px; border-radius: 24px; cursor: pointer;
+  background: var(--surface-2); color: var(--muted);
+  border: 1px solid var(--border);
+  font-size: 14px; text-align: left;
+  transition: border-color .12s, background .12s;
+}
+.search-bar:hover { background: var(--surface); border-color: #3a3f49; }
+.search-bar:focus-within { border-color: var(--accent); background: var(--surface); }
+.search-bar .search-ic { color: var(--muted); flex: none; }
+.search-bar.active { border-color: var(--accent); }
+.search-bar.active .search-ic, .search-bar:focus-within .search-ic { color: var(--accent); }
+.search-input {
+  flex: 1; border: none; outline: none; background: transparent;
+  color: var(--text); font-size: 14px; padding: 0;
+}
+.search-input::placeholder { color: var(--muted); }
+
+.face-panel {
+  position: absolute; top: calc(100% + 6px); left: 4px; right: 4px; z-index: 40;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 14px; padding: 14px 16px 16px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+.face-panel-head { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 12px; }
+.face-row { display: flex; flex-wrap: wrap; gap: 14px; }
+.face-panel.expanded .face-row { max-height: 320px; overflow-y: auto; padding-right: 4px; }
+.face-chip {
+  display: flex; flex-direction: column; align-items: center; gap: 5px;
+  background: none; border: none; cursor: pointer; padding: 0; width: 60px;
+}
+.face-chip img {
+  width: 56px; height: 56px; border-radius: 50%; object-fit: cover;
+  background: var(--surface-2); border: 2px solid transparent;
+  transition: border-color .12s, transform .12s;
+}
+.face-chip:hover img { border-color: var(--accent); transform: scale(1.05); }
+.face-chip-label {
+  font-size: 11px; color: var(--muted); max-width: 64px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.face-chip-label.named { color: var(--text); font-weight: 600; }
+.face-no-match { margin: 12px 2px 0; }
+.face-see-all {
+  margin-top: 12px; background: none; border: none; cursor: pointer;
+  color: var(--accent); font-size: 13px; font-weight: 600; padding: 4px 0;
+}
+.face-see-all:hover { text-decoration: underline; }
+
+.face-filter {
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 4px 0;
+}
+.face-filter-avatar {
+  width: 30px; height: 30px; border-radius: 50%; object-fit: cover;
+  border: 2px solid var(--accent); background: var(--surface-2);
+}
+.person-name-input {
+  padding: 6px 10px; border-radius: 8px;
+  background: var(--surface-2); color: var(--text);
+  border: 1px solid var(--border); font-size: 13px; min-width: 140px;
+}
+.person-name-input:focus { outline: none; border-color: var(--accent); }
+
+/* Corrections panel for the active person: the faces it grouped, and the other
+   groups it could be joined with. */
+.person-edit {
+  margin: 10px 4px 0; padding: 14px 16px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+}
+.person-edit-sec + .person-edit-sec { margin-top: 16px; }
+.person-edit-head { font-size: 12px; font-weight: 600; color: var(--text); margin-bottom: 10px; }
+.person-edit-head .muted { font-weight: 400; }
+.face-strip { display: flex; flex-wrap: wrap; gap: 10px; max-height: 190px; overflow-y: auto; }
+.face-strip-item {
+  position: relative; display: flex; flex-direction: column; align-items: center; gap: 4px;
+  background: none; border: none; cursor: pointer; padding: 0; width: 52px;
+}
+.face-strip-item img {
+  width: 48px; height: 48px; border-radius: 8px; object-fit: cover;
+  background: var(--surface-2); border: 2px solid transparent; transition: border-color .12s;
+}
+.face-strip-item:hover img { border-color: var(--accent); }
+.face-strip-item:disabled { opacity: .4; cursor: default; }
+/* The remove affordance only appears on hover, so the strip reads as a gallery
+   of faces rather than a row of delete buttons. */
+.face-strip-x {
+  position: absolute; top: -4px; right: -4px;
+  width: 18px; height: 18px; border-radius: 50%;
+  background: var(--danger, #d64545); color: #fff;
+  font-size: 10px; line-height: 18px; text-align: center;
+  opacity: 0; transition: opacity .12s;
+}
+.face-strip-item:hover .face-strip-x { opacity: 1; }
+.face-strip-label {
+  font-size: 10px; color: var(--muted); max-width: 52px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.face-strip-item.confirming img { border-color: var(--danger, #d64545); }
+.face-strip-item.confirming .face-strip-label { color: var(--danger, #d64545); font-weight: 600; }

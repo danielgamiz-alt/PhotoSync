@@ -119,6 +119,12 @@ function render(s) {
   $('notifications').disabled = !s.notificationsAvailable;
   $('notifyUnavailable').classList.toggle('hidden', s.notificationsAvailable);
 
+  // Face-search settings appear only when the feature is available on this PC.
+  $('faceCard').classList.toggle('hidden', !s.faceSearch);
+  if (s.faceSearch && s.facePace) setInput($('facePace'), s.facePace);
+  renderFaceModel(s.faceModel);
+  renderFaceScan(s.faceScan);
+
   if (s.version) {
     $('appVersion').textContent = 'v' + s.version;
     $('aboutVersion').textContent = 'v' + s.version;
@@ -129,6 +135,42 @@ function render(s) {
 }
 
 // Always-visible reassurance line under the header.
+// Face-recognition model picker: reflects the selected pack, download progress
+// for the on-demand high-accuracy pack, and whether a re-scan is under way.
+function renderFaceModel(fm) {
+  if (!fm) return;
+  setInput($('faceModel'), fm.selected || 'buffalo_s');
+  const hint = $('faceModelHint');
+  const d = fm.download;
+  if (d && d.state === 'downloading') {
+    hint.textContent = `Downloading the high-accuracy model… ${d.percent || 0}%`;
+  } else if (d && d.state === 'error') {
+    hint.textContent = `Download failed: ${d.error}. Still using ${fm.active === 'buffalo_l' ? 'High accuracy' : 'Standard'}.`;
+  } else if (fm.selected !== fm.active) {
+    hint.textContent = 'Selected model is not installed yet — using Standard for now.';
+  } else if (fm.active === 'buffalo_l') {
+    hint.textContent = 'Using the high-accuracy model.';
+  } else {
+    hint.textContent = 'Switching models re-scans your photos in the background (each photo is processed once).';
+  }
+}
+
+// Progress of the background face scan, with a way to hurry it along. Only shown
+// while a scan is actually running — a re-scan of a big library takes a long time
+// at the gentle default, and it helps to know it's working and how far it's got.
+function renderFaceScan(scan) {
+  const note = $('faceRescanNote');
+  if (!scan || !scan.scanning || !scan.total) {
+    note.classList.add('hidden');
+    return;
+  }
+  note.classList.remove('hidden');
+  const pct = Math.floor((scan.done / scan.total) * 100);
+  $('faceRescanCount').textContent = `Scanning faces: ${scan.done.toLocaleString()} of ${scan.total.toLocaleString()} photos (${pct}%).`;
+  $('faceRescanFast').classList.toggle('hidden', scan.boosted);
+  $('faceRescanHint').textContent = scan.boosted ? 'Running at full speed until it catches up.' : '';
+}
+
 function renderStatusStrip(s) {
   const strip = $('statusStrip');
   let warn = false;
@@ -303,6 +345,18 @@ $('autostart').onchange = action(async (e) => {
 
 $('notifications').onchange = action(async (e) => {
   render(await api('/api/notifications', 'POST', { enabled: e.target.checked }));
+});
+
+$('facePace').onchange = action(async (e) => {
+  render(await api('/api/face-pace', 'POST', { pace: e.target.value }));
+});
+
+$('faceModel').onchange = action(async (e) => {
+  render(await api('/api/face-model', 'POST', { pack: e.target.value }));
+});
+
+$('faceRescanFast').onclick = action(async () => {
+  render(await api('/api/face-boost', 'POST', {}));
 });
 
 $('copyUrl').onclick = () => {
