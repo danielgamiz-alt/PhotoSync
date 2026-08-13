@@ -6,7 +6,7 @@ const path = require('path');
 const { Worker } = require('worker_threads');
 
 const { THUMB_DIR } = require('./gallery-store');
-const { Clusterer, normalize, DIM } = require('./face-cluster');
+const { PeopleIndex, normalize, anchorOf } = require('./face-cluster');
 const faceModels = require('./face-models');
 
 // Face recognition (InsightFace: SCRFD + ArcFace via onnxruntime-node) is an
@@ -25,11 +25,21 @@ const NAMES_FILE = 'names.json';
 const FACE_CROP_DIR = 'faces';
 const AVATAR_SIZE = 128;
 const AVATAR_MARGIN = 0.4;
+// Which viewer derivative face crops are cut from. Big enough that a small face
+// still yields a sharp 128px avatar, and it is a size the viewer already caches.
+const AVATAR_SOURCE_SIZE = 1024;
 const MAX_NAME_LEN = 80;
 const QUANT = 127; // int8 quantization scale for persisted embeddings
-// After this many newly-embedded faces, re-cluster from scratch (cheap — pure
-// vector math on cached embeddings) so groups stay clean as the scan proceeds.
-const RECLUSTER_EVERY = 400;
+// After this many newly-embedded faces, reconsider the faces that matched
+// nothing at the time they were scanned — by now some of them have neighbours.
+// Grouping itself is incremental (see face-cluster.js), so unlike the old
+// centroid scheme there is no periodic from-scratch pass to pay for.
+//
+// A sweep costs one scan of the library per leftover face, so the interval grows
+// with the library: on a small one it runs often and keeps the people row fresh,
+// on a big one it backs off instead of re-checking the same stubborn faces.
+const SWEEP_EVERY = 400;
+const sweepInterval = (faces) => Math.max(SWEEP_EVERY, Math.round(faces / 10));
 const WORKER_TIMEOUT_MS = 60000;
 
 // CPU pacing presets. `duty` = fraction of wall-clock the scan spends working
@@ -57,28 +67,37 @@ class FaceStore {
    * @param {() => string} getRoot     current storage root
    * @param {Thumbnailer}  thumbnailer used for the HEIC-safe full-frame input
    * @param {object}       [options]   { getPace: () => 'gentle'|'balanced'|'faster',
-   *                                     getPack: () => 'buffalo_s'|'buffalo_l' }
+   *                                     getPack: () => 'buffalo_s'|'buffalo_l',
+   *                                     getMedia: (hash) => ({ path, type }) | null }
    */
   constructor(getRoot, thumbnailer, options = {}) {
     this.getRoot = getRoot;
     this.thumbnailer = thumbnailer;
     this.getPace = options.getPace || (() => DEFAULT_PACE);
     this.getPack = options.getPack || (() => faceModels.DEFAULT_PACK);
+    // Used to re-render a photo when a face crop is needed, since the big
+    // face-detection input is thrown away after the scan.
+    this.getMedia = options.getMedia || (() => null);
     this._runtime = runtimeAvailable() && sharp !== null;
     this._enabled = this._runtime && faceModels.resolve(this.getPack()) !== null;
     this._items = null;      // Map<hash, { faces:[{box,score,person,emb:Float32}] }>
-    this._clusterer = null;
+    this._index = null;
     this._names = null;      // Map<"<hash>:<idx>", name>
     this._dirtyItems = false;
     this._dirtyPeople = false;
     this._dirtyNames = false;
     this._saveTimer = null;
     this._warmupAbort = false;
-    this._sinceRecluster = 0;
+    this._sinceSweep = 0;
     this._pool = [];         // { worker, busy }
     this._queue = [];        // { imgPath, resolve }
     this._jobs = new Map();  // jobId -> { slot, resolve, timer }
     this._nextJob = 1;
+  }
+
+  /** True when onnxruntime + sharp are present, whatever model is installed. */
+  get runtimeAvailable() {
+    return this._runtime;
   }
 
   // Evaluated live: a model pack can be installed (downloaded) while running.
@@ -99,7 +118,7 @@ class FaceStore {
 
   _thresholds() {
     const a = this._active();
-    return a ? { join: a.pack.join, merge: a.pack.merge } : {};
+    return a ? { match: a.pack.match, minFaces: a.pack.minFaces } : {};
   }
 
   _pace() { return PACES[this.getPace()] || PACES[DEFAULT_PACE]; }
@@ -133,27 +152,59 @@ class FaceStore {
   }
 
   // Remove artifacts from a previous engine so nothing stale is served or mixed
-  // into the new cluster space. Best-effort and synchronous-safe.
+  // into the new cluster space. Best-effort and synchronous-safe. The user's
+  // names and corrections are anchored to faces that are about to be re-detected
+  // with different embeddings, so they go too.
   _wipeStale() {
     for (const f of [FACES_FILE, PEOPLE_FILE, NAMES_FILE]) {
       try { fs.unlinkSync(this._file(f)); } catch { /* ignore */ }
     }
     try { fs.rmSync(this._file(FACE_CROP_DIR), { recursive: true, force: true }); } catch { /* ignore */ }
     this._items = new Map();
-    this._clusterer = new Clusterer(this._thresholds());
+    this._index = null;
     this._names = new Map();
   }
 
-  _loadClusterer() {
-    if (this._clusterer) return this._clusterer;
-    try {
-      // Persisted thresholds are overridden by the active pack's, so a
-      // re-tuned pack takes effect on the next recompute.
-      this._clusterer = Clusterer.fromJSON({ ...JSON.parse(fs.readFileSync(this._file(PEOPLE_FILE), 'utf8')), ...this._thresholds() });
-    } catch {
-      this._clusterer = new Clusterer(this._thresholds());
+  /**
+   * The people index, populated from the cached faces. people.json holds only
+   * bookkeeping and the user's corrections — which person each face belongs to
+   * lives in faces.json, so there is no second copy of the grouping to drift out
+   * of sync. Thresholds always come from the active pack, so a re-tuned pack
+   * takes effect on the next sweep.
+   */
+  _loadIndex() {
+    if (this._index) return this._index;
+    // Load the faces first: an engine mismatch in there wipes everything,
+    // including the index we are about to build.
+    const items = this._loadItems();
+    let saved = null;
+    try { saved = JSON.parse(fs.readFileSync(this._file(PEOPLE_FILE), 'utf8')); } catch { saved = null; }
+    this._index = PeopleIndex.fromJSON(saved, this._thresholds());
+    for (const [hash, rec] of items) {
+      rec.faces.forEach((f, faceIdx) => {
+        if (!f.emb) return;
+        const row = this._index.put({ hash, faceIdx, score: f.score, emb: f.emb });
+        this._index.meta[row].person = f.person == null ? null : f.person;
+        if (f.person != null && f.person >= this._index.nextId) this._index.nextId = f.person + 1;
+      });
     }
-    return this._clusterer;
+    this._index.applyCorrections();
+    return this._index;
+  }
+
+  /** Copy the index's person assignments back onto the records we persist. */
+  _stamp() {
+    const items = this._loadItems();
+    const index = this._index;
+    if (!index) return;
+    for (const [, rec] of items) for (const f of rec.faces) f.person = null;
+    for (let r = 0; r < index.n; r++) {
+      const m = index.meta[r];
+      const rec = items.get(m.hash);
+      if (rec && rec.faces[m.faceIdx]) rec.faces[m.faceIdx].person = m.person;
+    }
+    this._dirtyItems = true;
+    this._dirtyPeople = true;
   }
 
   _loadNames() {
@@ -184,9 +235,9 @@ class FaceStore {
         }
         await writeJsonAtomic(this._file(FACES_FILE), { engine: this._engine(), items });
       }
-      if (this._dirtyPeople && this._clusterer) {
+      if (this._dirtyPeople && this._index) {
         this._dirtyPeople = false;
-        await writeJsonAtomic(this._file(PEOPLE_FILE), this._clusterer.toJSON());
+        await writeJsonAtomic(this._file(PEOPLE_FILE), this._index.toJSON());
       }
       if (this._dirtyNames && this._names) {
         this._dirtyNames = false;
@@ -200,20 +251,26 @@ class FaceStore {
   // ---- background scan -----------------------------------------------------
 
   /**
-   * Detect + embed + cluster faces for every image not yet processed. Resumable
+   * Detect + embed + group faces for every image not yet processed. Resumable
    * (skips done hashes), yields while the gallery is active, and paces itself to
-   * the configured CPU budget. Re-clusters periodically and once at the end.
+   * the configured CPU budget. Grouping happens as each photo is scanned; the
+   * leftovers that matched nothing are swept periodically.
    */
   async warmUp(items) {
     if (!this._enabled) return;
+    // Clear detection inputs left behind by an earlier scan — one can be briefly
+    // locked when that scan tries to remove it, and if the library is fully
+    // scanned this method returns below without ever sweeping again.
+    await this.thumbnailer.sweepFaceInputs().catch(() => {});
     this._warmupAbort = false;
     const map = this._loadItems();
-    this._loadClusterer();
+    this._loadIndex();
     this._loadNames();
     const pending = items.filter((m) => m.type !== 'video' && !map.has(m.hash));
     if (!pending.length) return;
     const pace = this._pace();
     const root = this.getRoot();
+    this._scanning = true;
 
     let i = 0;
     const worker = async () => {
@@ -235,9 +292,16 @@ class FaceStore {
         if (duty < 1) await sleep(Math.min(5000, (Date.now() - t0) * (1 / duty - 1)));
       }
     };
-    await Promise.all(Array.from({ length: pace.workers }, worker));
-    if (!this._warmupAbort) this._recompute();
-    await this._flush();
+    try {
+      await Promise.all(Array.from({ length: pace.workers }, worker));
+      if (!this._warmupAbort) this._sweep();
+      await this._flush();
+    } finally {
+      this._scanning = false;
+      // Catch any detection input that couldn't be deleted at the time (on
+      // Windows the file is occasionally still mapped when we ask).
+      await this.thumbnailer.sweepFaceInputs().catch(() => {});
+    }
   }
 
   async _process(m, root) {
@@ -245,43 +309,54 @@ class FaceStore {
     const fd = await this.thumbnailer.faceInput(m.hash, abs, m.type);
     if (!fd) return; // couldn't render input — leave unprocessed so a later pass retries
     const detected = await this._detect(fd);
-    const clusterer = this._loadClusterer();
+    // The input is a large full-frame render kept only for this step; boxes are
+    // stored as fractions so an avatar can later be cut from any derivative.
+    await this.thumbnailer.dropFaceInput(m.hash);
+    const index = this._loadIndex();
     const rec = {
       faces: detected.map((f) => ({ box: f.box, score: f.score, person: null, emb: f.desc && Float32Array.from(f.desc) })),
     };
-    rec.faces.forEach((f, idx) => {
-      if (f.emb) f.person = clusterer.add(f.emb, { hash: m.hash, faceIdx: idx, score: f.score });
-    });
     this._loadItems().set(m.hash, rec);
+    rec.faces.forEach((f, idx) => {
+      if (f.emb) f.person = index.add(f.emb, { hash: m.hash, faceIdx: idx, score: f.score });
+    });
     this._dirtyItems = true;
     if (detected.length) {
       this._dirtyPeople = true;
-      this._sinceRecluster += detected.length;
-      if (this._sinceRecluster >= RECLUSTER_EVERY) this._recompute();
+      this._sinceSweep += detected.length;
+      if (this._sinceSweep >= sweepInterval(index.n)) this._sweep();
     }
     this._scheduleSave();
   }
 
-  /** Re-cluster from scratch over all cached embeddings and re-stamp person ids. */
-  _recompute() {
-    const flat = [];
-    for (const [hash, rec] of this._loadItems()) {
-      rec.faces.forEach((f, i) => { if (f.emb) flat.push({ hash, faceIdx: i, score: f.score, emb: f.emb }); });
-    }
-    if (!flat.length) return;
-    const c = Clusterer.rebuild(flat, this._thresholds());
-    // Stamp each face with the cluster it landed in.
-    for (const [, rec] of this._loadItems()) for (const f of rec.faces) f.person = null;
-    for (const cl of c.clusters) {
-      for (const mem of cl.members) {
-        const rec = this._loadItems().get(mem.hash);
-        if (rec && rec.faces[mem.faceIdx]) rec.faces[mem.faceIdx].person = cl.id;
-      }
-    }
-    this._clusterer = c;
-    this._dirtyItems = true;
-    this._dirtyPeople = true;
-    this._sinceRecluster = 0;
+  /**
+   * Reconsider the faces that matched nothing when they were scanned. Grouping is
+   * otherwise fully incremental, so this is the only periodic pass — and it only
+   * looks at the leftovers, not the whole library.
+   */
+  _sweep() {
+    const index = this._loadIndex();
+    this._sinceSweep = 0;
+    if (!index.n) return 0;
+    const assigned = index.sweep();
+    this._stamp();
+    this._scheduleSave();
+    return assigned;
+  }
+
+  /**
+   * Re-derive every person from scratch over the cached embeddings. Only needed
+   * when the grouping rules themselves change (a re-tuned threshold), since the
+   * incremental path keeps up otherwise. O(faces²), so it is never scheduled —
+   * callers ask for it explicitly.
+   */
+  regroup() {
+    const index = this._loadIndex();
+    if (!index.n) return { ok: true, people: 0 };
+    index.rebuild();
+    this._stamp();
+    this._scheduleSave();
+    return { ok: true, people: index.groups().size };
   }
 
   // ---- worker pool ---------------------------------------------------------
@@ -316,6 +391,7 @@ class FaceStore {
       intraOp: this._pace().intraOp,
       detThreshold: active.pack.detThreshold,
       minFace: active.pack.minFace,
+      flipTta: active.pack.flipTta !== false,
     };
     const slot = { worker: new Worker(path.join(__dirname, 'face-worker.js'), { workerData }), busy: false };
     slot.worker.on('message', (msg) => this._settle(slot, msg));
@@ -356,10 +432,19 @@ class FaceStore {
   async reload() {
     await this.dispose();
     this._items = null;
-    this._clusterer = null;
+    this._index = null;
     this._names = null;
-    this._sinceRecluster = 0;
+    this._sinceSweep = 0;
     this._warmupAbort = false;
+  }
+
+  /**
+   * How far the background scan has got, for the dashboard. `total` is the number
+   * of images in the library, which the store doesn't own.
+   */
+  progress(total = 0) {
+    if (!this._enabled) return { done: 0, total: 0, scanning: false };
+    return { done: this._items ? this._items.size : 0, total, scanning: this._scanning === true };
   }
 
   /** Model/accuracy state for the dashboard. */
@@ -405,7 +490,7 @@ class FaceStore {
     if (!this._enabled) return { people: [], total: 0 };
     const names = this._clusterNames();
     const query = String(q || '').trim().toLowerCase();
-    let ranked = this._loadClusterer().ranked(query ? 1 : minSize).filter((c) => c.rep);
+    let ranked = this._loadIndex().ranked(query ? 1 : minSize).filter((c) => c.rep);
     if (query) ranked = ranked.filter((c) => { const n = names.get(c.id); return n && n.toLowerCase().includes(query); });
     const total = ranked.length;
     const people = ranked.slice(0, limit).map((c) => ({ id: c.id, count: c.count, name: names.get(c.id) || null }));
@@ -423,29 +508,30 @@ class FaceStore {
   }
 
   /**
-   * Cached square avatar crop for a person, cropped from the representative
-   * face's full-frame detection derivative. Content-addressed by the rep face,
-   * so it survives re-clustering. Null if it can't be resolved.
+   * Cached square avatar crop for one face, cut out of a viewer-sized derivative
+   * of the photo. Content-addressed by the face, so it survives re-grouping.
+   * Null if it can't be resolved.
    */
-  async avatar(id) {
+  async faceCrop(hash, faceIdx) {
     if (!this._enabled || !sharp) return null;
-    const cluster = this._loadClusterer().clusters.find((c) => c.id === Number(id));
-    if (!cluster || !cluster.rep) return null;
-    const { hash, faceIdx } = cluster.rep;
     const rec = this._loadItems().get(hash);
     const face = rec && rec.faces && rec.faces[faceIdx];
-    if (!face) return null;
+    if (!face || !Array.isArray(face.box)) return null;
 
     const dir = this._file(FACE_CROP_DIR);
     const out = path.join(dir, `${hash}-${faceIdx}.webp`);
     if (fs.existsSync(out)) return out;
-    const fd = path.join(this._file(''), `${hash}-fd.webp`);
-    if (!fs.existsSync(fd)) return null;
+    // Boxes are fractions of the frame, so any full-frame derivative will do. The
+    // face-detection input is deleted after a scan, so ask for the viewer copy.
+    const media = this.getMedia(hash);
+    if (!media) return null;
+    const src = await this.thumbnailer.view(hash, path.join(this.getRoot(), media.path), media.type, AVATAR_SOURCE_SIZE);
+    if (!src) return null;
     try {
-      const meta = await sharp(fd).metadata();
+      const meta = await sharp(src).metadata();
       const crop = expandBox(face.box, AVATAR_MARGIN, meta.width, meta.height);
       await fsp.mkdir(dir, { recursive: true });
-      await sharp(fd).extract({ left: crop.x, top: crop.y, width: crop.w, height: crop.h })
+      await sharp(src).extract({ left: crop.x, top: crop.y, width: crop.w, height: crop.h })
         .resize(AVATAR_SIZE, AVATAR_SIZE, { fit: 'cover' }).webp({ quality: 82 }).toFile(out);
       return out;
     } catch {
@@ -453,33 +539,86 @@ class FaceStore {
     }
   }
 
+  /** Avatar for a person: the crop of its clearest face. */
+  async avatar(id) {
+    if (!this._enabled) return null;
+    const rep = this._loadIndex().repOf(id);
+    return rep ? this.faceCrop(rep.hash, rep.faceIdx) : null;
+  }
+
   // ---- names ---------------------------------------------------------------
 
   setName(clusterId, rawName) {
     if (!this._enabled) return { ok: false };
     const id = Number(clusterId);
-    const cluster = this._loadClusterer().clusters.find((c) => c.id === id);
-    if (!cluster) return { ok: false };
+    const index = this._loadIndex();
     const names = this._loadNames();
-    const items = this._loadItems();
     const name = String(rawName || '').trim().slice(0, MAX_NAME_LEN);
 
     let anchorKey = null;
     for (const [key] of names) {
       const { hash, idx } = parseAnchor(key);
-      const rec = items.get(hash);
-      const person = rec && rec.faces && rec.faces[idx] && rec.faces[idx].person;
-      if (person === id) { anchorKey = key; break; }
+      if (index.personOf(hash, idx) === id) { anchorKey = key; break; }
     }
     if (!anchorKey) {
-      if (!cluster.rep) return { ok: false };
-      anchorKey = `${cluster.rep.hash}:${cluster.rep.faceIdx}`;
+      const rep = index.repOf(id);
+      if (!rep) return { ok: false };
+      anchorKey = anchorOf(rep.hash, rep.faceIdx);
     }
     if (name) names.set(anchorKey, name);
     else names.delete(anchorKey);
     this._dirtyNames = true;
     this._scheduleSave();
     return { ok: true, name: name || null };
+  }
+
+  // ---- corrections ---------------------------------------------------------
+
+  /**
+   * Declare two people to be the same person. The grouping deliberately errs
+   * towards splitting someone rather than mixing two people up, so this is the
+   * repair for the failure it does make. The merge is remembered against a face
+   * in each group, so it still holds after re-grouping (see face-cluster.js).
+   */
+  mergePeople(a, b) {
+    if (!this._enabled) return { ok: false };
+    const index = this._loadIndex();
+    const res = index.mergePeople(Number(a), Number(b));
+    if (!res.ok) return res;
+    this._stamp();
+    this._scheduleSave();
+    return { ok: true, person: res.person };
+  }
+
+  /** Remove one face from the person it was put in — "that isn't them". */
+  detachFace(hash, faceIdx) {
+    if (!this._enabled) return { ok: false };
+    const index = this._loadIndex();
+    const res = index.detach(hash, Number(faceIdx));
+    if (!res.ok) return res;
+    const names = this._loadNames();
+    const key = anchorOf(hash, Number(faceIdx));
+    if (names.delete(key)) this._dirtyNames = true;
+    fsp.unlink(path.join(this._file(FACE_CROP_DIR), `${hash}-${Number(faceIdx)}.webp`)).catch(() => {});
+    this._stamp();
+    this._scheduleSave();
+    return { ok: true };
+  }
+
+  /**
+   * Every face of a person, newest photos first, so the UI can show what it put
+   * in a group and let the user pull the wrong ones out.
+   */
+  facesOfPerson(id) {
+    if (!this._enabled) return [];
+    const index = this._loadIndex();
+    const pid = Number(id);
+    const out = [];
+    for (let r = 0; r < index.n; r++) {
+      const m = index.meta[r];
+      if (m.person === pid) out.push({ hash: m.hash, faceIdx: m.faceIdx, score: m.score });
+    }
+    return out.sort((x, y) => (y.score || 0) - (x.score || 0));
   }
 
   // ---- deletion ------------------------------------------------------------
@@ -497,7 +636,10 @@ class FaceStore {
     }
     const dir = this._file(FACE_CROP_DIR);
     for (let i = 0; i < rec.faces.length; i++) fsp.unlink(path.join(dir, `${hash}-${i}.webp`)).catch(() => {});
-    this._recompute();
+    // Dropping a photo's faces leaves everyone else's grouping valid, so there is
+    // nothing to recompute — unlike the old centroid scheme, where every centroid
+    // shifted.
+    if (this._index) { this._index.forget(hash); this._dirtyPeople = true; }
     this._scheduleSave();
   }
 }
@@ -520,10 +662,14 @@ function dequant(b64) {
   return normalize(v); // renormalize so cosine math stays exact
 }
 
-function expandBox([x, y, w, h], margin, imgW, imgH) {
-  const dx = Math.round(w * margin), dy = Math.round(h * margin);
-  const left = Math.max(0, x - dx), top = Math.max(0, y - dy);
-  const right = Math.min(imgW, x + w + dx), bottom = Math.min(imgH, y + h + dy);
+// `box` is [x, y, w, h] as fractions of the frame; the result is pixels in an
+// image of the given size, padded by `margin` so an avatar shows some hair and
+// chin rather than a tight crop.
+function expandBox([fx, fy, fw, fh], margin, imgW, imgH) {
+  const x = fx * imgW, y = fy * imgH, w = fw * imgW, h = fh * imgH;
+  const dx = w * margin, dy = h * margin;
+  const left = Math.max(0, Math.round(x - dx)), top = Math.max(0, Math.round(y - dy));
+  const right = Math.min(imgW, Math.round(x + w + dx)), bottom = Math.min(imgH, Math.round(y + h + dy));
   return { x: left, y: top, w: Math.max(1, right - left), h: Math.max(1, bottom - top) };
 }
 

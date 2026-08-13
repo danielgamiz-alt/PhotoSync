@@ -25,6 +25,14 @@ const { execFile } = require('child_process');
 // NOT interchangeable: the two models produce differently-scaled similarity
 // distributions, and reusing one pack's numbers on the other is exactly how
 // different people end up merged into one.
+//
+// The `match` thresholds below were calibrated by measuring, on real family
+// libraries, the highest cosine similarity between faces of two DIFFERENT people
+// and setting the threshold above it. That gap is the whole story of why the two
+// packs differ in quality: buffalo_l keeps different people at most ~0.40 apart
+// while its same-person pairs sit around 0.53, whereas buffalo_s pushed two
+// different people as close as 0.487 — overlapping its same-person range, so no
+// threshold can separate them reliably. High accuracy isn't a nicety here.
 
 const BUNDLED_DIR = path.join(__dirname, '..', 'models');
 
@@ -40,7 +48,7 @@ const PACKS = {
     id: 'buffalo_s',
     label: 'Standard',
     // Bump when anything affecting embeddings changes; a mismatch re-scans.
-    engine: 'buffalo_s.v2',
+    engine: 'buffalo_s.v3',
     det: 'det_500m.onnx',
     rec: 'w600k_mbf.onnx',
     bundled: true,
@@ -48,25 +56,28 @@ const PACKS = {
     // pattern, or too small to embed reliably.
     detThreshold: 0.7,
     minFace: 32,
-    // Cosine thresholds for clustering (see face-cluster.js).
-    join: 0.62,
-    merge: 0.58,
+    // Clustering (see face-cluster.js). Set just above the 0.487 that two
+    // different people reached with this model, so a merge is impossible; the
+    // cost is that one person is more often split across groups, which the merge
+    // UI fixes and which is much preferable to the reverse.
+    match: 0.5,
+    minFaces: 3,
     approxBytes: 16 * 1024 * 1024,
   },
   buffalo_l: {
     id: 'buffalo_l',
     label: 'High accuracy',
-    engine: 'buffalo_l.v1',
+    engine: 'buffalo_l.v2',
     det: 'det_10g.onnx',
     rec: 'w600k_r50.onnx',
     bundled: false,
     detThreshold: 0.7,
     minFace: 32,
-    // Calibrated on a real family library: these separate people who the
-    // Standard pack merged, at the cost of occasionally splitting one person
-    // into two groups (recoverable by naming/merging, unlike a bad merge).
-    join: 0.68,
-    merge: 0.64,
+    // Comfortably above the 0.404 that two different people reached with this
+    // model, and low enough that on a real 700-photo library every person came
+    // out as exactly one group with no cross-person mixing.
+    match: 0.45,
+    minFaces: 3,
     approxBytes: 275 * 1024 * 1024,
     download: {
       url: 'https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip',
@@ -81,7 +92,14 @@ const PACKS = {
   },
 };
 
-const DEFAULT_PACK = 'buffalo_s';
+// High accuracy is the default because the Standard pack cannot reliably tell
+// similar-looking family members apart (see the calibration note above), and
+// getting that wrong is the difference between a useful feature and a confusing
+// one. It is downloaded on the first face scan; until then, and whenever the
+// download can't happen, everything degrades to the bundled pack rather than
+// switching face search off.
+const DEFAULT_PACK = 'buffalo_l';
+const BUNDLED_PACK = 'buffalo_s';
 
 function get(packId) {
   return PACKS[packId] || PACKS[DEFAULT_PACK];
@@ -102,14 +120,15 @@ function isInstalled(packId) {
 
 /**
  * The pack we can actually run: the requested one when installed, otherwise the
- * bundled default. Callers use this so a missing download degrades to Standard
- * rather than switching face search off.
+ * bundled one. Callers use this so a missing download degrades to Standard
+ * rather than switching face search off. Note the fallback is the BUNDLED pack,
+ * not the default one — the default is itself a download.
  */
 function resolve(packId) {
   const dir = locate(packId);
   if (dir) return { pack: get(packId), dir };
-  const fallbackDir = locate(DEFAULT_PACK);
-  return fallbackDir ? { pack: get(DEFAULT_PACK), dir: fallbackDir } : null;
+  const fallbackDir = locate(BUNDLED_PACK);
+  return fallbackDir ? { pack: get(BUNDLED_PACK), dir: fallbackDir } : null;
 }
 
 function listPacks() {
@@ -240,4 +259,4 @@ async function ensure(packId, onProgress = () => {}) {
   }
 }
 
-module.exports = { PACKS, DEFAULT_PACK, get, locate, isInstalled, resolve, listPacks, ensure, downloadRoot };
+module.exports = { PACKS, DEFAULT_PACK, BUNDLED_PACK, get, locate, isInstalled, resolve, listPacks, ensure, downloadRoot };

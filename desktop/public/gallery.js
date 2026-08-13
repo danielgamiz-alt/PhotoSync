@@ -255,6 +255,7 @@
   function selectPerson(p) {
     currentPerson = p;
     closeFacePanel();
+    closePersonEdit(); // the previous person's faces don't belong to this one
     selected.clear();
     // Show the active-filter chip with this person's avatar + name field.
     $('faceFilter').classList.remove('hidden');
@@ -271,11 +272,106 @@
     if (!currentPerson) return;
     currentPerson = null;
     $('faceFilter').classList.add('hidden');
+    closePersonEdit();
     $('searchBar').classList.remove('active');
     selected.clear();
     renderedSig = '';
     loadMedia();
   }
+
+  // ---- fixing a group ------------------------------------------------------
+  // Two corrections, mirroring the two mistakes grouping can make: a face that
+  // isn't this person (remove it) and one person split across two groups (join
+  // them). Both are remembered against the faces themselves, so they survive the
+  // background re-grouping that runs as the library grows.
+
+  function closePersonEdit() {
+    $('personEdit').classList.add('hidden');
+    $('personEditHint').textContent = '';
+  }
+
+  async function loadPersonEdit() {
+    if (!currentPerson) return;
+    const hint = $('personEditHint');
+    hint.textContent = 'Loading…';
+    try {
+      const [mine, others] = await Promise.all([
+        fetch(`/api/people/faces?person=${currentPerson.id}&limit=60`).then((r) => r.json()),
+        fetch('/api/people?limit=60').then((r) => r.json()),
+      ]);
+      $('personFaces').innerHTML = (mine.faces || []).map((f) => `
+        <button class="face-strip-item" data-hash="${escapeHtml(f.hash)}" data-face="${f.faceIdx}" title="Remove this face from the group">
+          <img src="/media/face?hash=${encodeURIComponent(f.hash)}&faceIdx=${f.faceIdx}" alt="" loading="lazy" />
+          <span class="face-strip-x" aria-hidden="true">✕</span>
+        </button>`).join('');
+      const candidates = (others.people || []).filter((p) => p.id !== currentPerson.id);
+      $('personMergeRow').innerHTML = candidates.map((p) => `
+        <button class="face-strip-item" data-merge="${p.id}" title="${escapeHtml(p.name || 'Unnamed')} — ${p.count} photos">
+          <img src="/media/face?person=${p.id}" alt="" loading="lazy" />
+          <span class="face-strip-label">${escapeHtml(p.name || `${p.count}`)}</span>
+        </button>`).join('');
+      $('personMergeEmpty').classList.toggle('hidden', candidates.length > 0);
+      hint.textContent = `${mine.total} face${mine.total === 1 ? '' : 's'} in this group`;
+    } catch {
+      hint.textContent = "Couldn't load this group";
+    }
+  }
+
+  $('personFixBtn').onclick = () => {
+    const panel = $('personEdit');
+    if (panel.classList.contains('hidden')) { panel.classList.remove('hidden'); loadPersonEdit(); }
+    else closePersonEdit();
+  };
+
+  $('personFaces').onclick = async (e) => {
+    const item = e.target.closest('.face-strip-item');
+    if (!item || !currentPerson) return;
+    item.disabled = true;
+    try {
+      await fetch('/api/people/remove-face', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ hash: item.getAttribute('data-hash'), faceIdx: Number(item.getAttribute('data-face')) }),
+      });
+      lastPeopleFetch = 0;
+      renderedSig = '';
+      await Promise.all([loadPersonEdit(), loadMedia()]);
+    } catch {
+      item.disabled = false;
+      $('personEditHint').textContent = "Couldn't remove that face";
+    }
+  };
+
+  // Merging can't be undone, so the chip asks for a second click first.
+  let pendingMerge = null;
+  $('personMergeRow').onclick = async (e) => {
+    const item = e.target.closest('.face-strip-item');
+    if (!item || !currentPerson) return;
+    const id = Number(item.getAttribute('data-merge'));
+    if (pendingMerge !== id) {
+      pendingMerge = id;
+      $('personMergeRow').querySelectorAll('.face-strip-item').forEach((el) => el.classList.remove('confirming'));
+      item.classList.add('confirming');
+      $('personEditHint').textContent = 'Click again to join these two groups.';
+      return;
+    }
+    pendingMerge = null;
+    try {
+      const r = await fetch('/api/people/merge', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ person: id, into: currentPerson.id }),
+      }).then((res) => res.json());
+      if (r.person) currentPerson = { ...currentPerson, id: r.person };
+      lastPeopleFetch = 0;
+      renderedSig = '';
+      $('faceFilterAvatar').src = `/media/face?person=${currentPerson.id}&t=${Date.now()}`;
+      await Promise.all([loadPersonEdit(), loadMedia()]);
+      $('personEditHint').textContent = 'Groups joined ✓';
+    } catch {
+      $('personEditHint').textContent = "Couldn't join those groups";
+    }
+  };
 
   async function savePersonName() {
     if (!currentPerson) return;

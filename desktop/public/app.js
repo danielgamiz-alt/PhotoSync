@@ -123,6 +123,7 @@ function render(s) {
   $('faceCard').classList.toggle('hidden', !s.faceSearch);
   if (s.faceSearch && s.facePace) setInput($('facePace'), s.facePace);
   renderFaceModel(s.faceModel);
+  renderFaceScan(s.faceScan);
 
   if (s.version) {
     $('appVersion').textContent = 'v' + s.version;
@@ -152,6 +153,22 @@ function renderFaceModel(fm) {
   } else {
     hint.textContent = 'Switching models re-scans your photos in the background (each photo is processed once).';
   }
+}
+
+// Progress of the background face scan, with a way to hurry it along. Only shown
+// while a scan is actually running — a re-scan of a big library takes a long time
+// at the gentle default, and it helps to know it's working and how far it's got.
+function renderFaceScan(scan) {
+  const note = $('faceRescanNote');
+  if (!scan || !scan.scanning || !scan.total) {
+    note.classList.add('hidden');
+    return;
+  }
+  note.classList.remove('hidden');
+  const pct = Math.floor((scan.done / scan.total) * 100);
+  $('faceRescanCount').textContent = `Scanning faces: ${scan.done.toLocaleString()} of ${scan.total.toLocaleString()} photos (${pct}%).`;
+  $('faceRescanFast').classList.toggle('hidden', scan.boosted);
+  $('faceRescanHint').textContent = scan.boosted ? 'Running at full speed until it catches up.' : '';
 }
 
 function renderStatusStrip(s) {
@@ -336,6 +353,10 @@ $('facePace').onchange = action(async (e) => {
 
 $('faceModel').onchange = action(async (e) => {
   render(await api('/api/face-model', 'POST', { pack: e.target.value }));
+});
+
+$('faceRescanFast').onclick = action(async () => {
+  render(await api('/api/face-boost', 'POST', {}));
 });
 
 $('copyUrl').onclick = () => {

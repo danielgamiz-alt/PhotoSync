@@ -10,6 +10,15 @@
 // transform; ArcFace turns that into a 512-d embedding. This replaced the old
 // face-api/tfjs stack, which detected on a cropped thumbnail with a much weaker
 // model and grouped the same person poorly.
+//
+// The detector runs on a 640px letterboxed copy — its native input size — but
+// the coordinates it returns are scaled back to the source image, so the 112x112
+// crop handed to ArcFace is cut from the FULL-resolution frame. This matters more
+// than it sounds: on a phone photo a face is often only 50-70px across once the
+// frame has been squeezed into 640, and upscaling that to 112 feeds the
+// recognizer mostly blur. Measured on a real library, 77% of faces were under
+// 112px in the old 640px input. Immich does the same thing (`letterbox` returns a
+// scale factor and `align_face` warps out of the full-size array).
 
 const { parentPort, workerData } = require('worker_threads');
 
@@ -23,6 +32,10 @@ const DET_SIZE = 640;       // SCRFD square input (image is letterboxed into it)
 const NMS_THRESH = 0.4;
 const STRIDES = [8, 16, 32];
 const NUM_ANCHORS = 2;
+// Average each embedding with the one from the mirrored crop. A standard, cheap
+// bit of test-time augmentation: it cancels some of the left/right asymmetry that
+// lighting and pose introduce. Costs a second recognizer pass per face.
+const FLIP_TTA = workerData.flipTta !== false;
 // Quality gates, supplied per model pack (see face-models.js). Below these a
 // detection is usually a logo/pattern rather than a face, or is too small to
 // embed reliably — both of which pollute a person's group with the wrong faces.
@@ -37,6 +50,11 @@ const TEMPLATE = [
 async function init() {
   ort = require('onnxruntime-node');
   sharp = require('sharp');
+  // libvips keeps recently-read files open in its operation cache, which on
+  // Windows makes the input file un-deletable (EBUSY) — and the caller deletes
+  // each face-detection input right after we read it. Nothing here is ever read
+  // twice, so the cache only costs us memory in a background worker anyway.
+  sharp.cache(false);
   // Keep ORT's own intra-op pool modest; the gentle-background pacing lives in
   // face-store, and a small pool leaves cores for the rest of the app.
   const opt = { intraOpNumThreads: workerData.intraOp || 2, graphOptimizationLevel: 'all' };
@@ -103,7 +121,12 @@ function nms(dets) {
   return keep;
 }
 
-async function detect(rgb, W, H) {
+/**
+ * Detect faces on a DET_SIZE letterbox of the image. `rgb`/`W`/`H` describe the
+ * already-downscaled copy and `scale` is how much smaller it is than the source,
+ * so every returned box and landmark is divided back into source coordinates.
+ */
+async function detect(rgb, W, H, scale) {
   // Letterbox the image into a DET_SIZE square at the top-left, zero-padded.
   const blob = new Float32Array(3 * DET_SIZE * DET_SIZE);
   const plane = DET_SIZE * DET_SIZE;
@@ -134,10 +157,16 @@ async function detect(rgb, W, H) {
           if (score < DET_THRESH) continue;
           const cx = j * stride, cy = i * stride;
           const bo = idx * 4;
-          const box = [cx - bbox[bo] * stride, cy - bbox[bo + 1] * stride, cx + bbox[bo + 2] * stride, cy + bbox[bo + 3] * stride];
+          // Straight back out of the letterbox into source-image coordinates.
+          const box = [
+            (cx - bbox[bo] * stride) / scale, (cy - bbox[bo + 1] * stride) / scale,
+            (cx + bbox[bo + 2] * stride) / scale, (cy + bbox[bo + 3] * stride) / scale,
+          ];
           const ko = idx * 10;
           const pts = [];
-          for (let k = 0; k < 5; k++) pts.push([cx + kps[ko + k * 2] * stride, cy + kps[ko + k * 2 + 1] * stride]);
+          for (let k = 0; k < 5; k++) {
+            pts.push([(cx + kps[ko + k * 2] * stride) / scale, (cy + kps[ko + k * 2 + 1] * stride) / scale]);
+          }
           dets.push({ box, score, kps: pts });
         }
       }
@@ -146,8 +175,10 @@ async function detect(rgb, W, H) {
   return nms(dets);
 }
 
-// Align a face to a 112x112 blob using its 5 landmarks, then ArcFace-embed it.
-async function embed(rgb, W, H, kps) {
+// Warp a face to the canonical 112x112 ArcFace crop using its 5 landmarks,
+// sampling bilinearly from the full-resolution frame. `mirror` flips the output
+// horizontally, which is how the flip-TTA pass gets its second view.
+function alignCrop(rgb, W, H, kps, mirror) {
   const M = similarityTransform(kps, TEMPLATE); // image coords -> template
   const a = M[0][0], b = M[0][1], c = M[1][0], d = M[1][1];
   const det2 = a * d - b * c;
@@ -170,35 +201,69 @@ async function embed(rgb, W, H, kps) {
         g = rgb[i00 + 1] * w00 + rgb[i10 + 1] * w10 + rgb[i01 + 1] * w01 + rgb[i11 + 1] * w11;
         bl = rgb[i00 + 2] * w00 + rgb[i10 + 2] * w10 + rgb[i01 + 2] * w01 + rgb[i11 + 2] * w11;
       }
-      const di = oy * 112 + ox;
+      const di = oy * 112 + (mirror ? 111 - ox : ox);
       outF[di] = (r - 127.5) / 127.5;
       outF[plane + di] = (g - 127.5) / 127.5;
       outF[2 * plane + di] = (bl - 127.5) / 127.5;
     }
   }
-  const input = new ort.Tensor('float32', outF, [1, 3, 112, 112]);
-  const out = await rec.run({ [rec.inputNames[0]]: input });
-  const v = out[rec.outputNames[0]].data;
+  return outF;
+}
+
+function l2normalize(v, out = new Float32Array(v.length)) {
   let norm = 0;
   for (let i = 0; i < v.length; i++) norm += v[i] * v[i];
   norm = Math.sqrt(norm) || 1;
-  const e = new Float32Array(v.length);
-  for (let i = 0; i < v.length; i++) e[i] = v[i] / norm;
-  return e;
+  for (let i = 0; i < v.length; i++) out[i] = v[i] / norm;
+  return out;
+}
+
+async function runRecognizer(blob) {
+  const input = new ort.Tensor('float32', blob, [1, 3, 112, 112]);
+  const out = await rec.run({ [rec.inputNames[0]]: input });
+  return out[rec.outputNames[0]].data;
+}
+
+/** 512-d L2-normalized embedding for one face. */
+async function embed(rgb, W, H, kps) {
+  const v = await runRecognizer(alignCrop(rgb, W, H, kps, false));
+  if (!FLIP_TTA) return l2normalize(v);
+  // Average the two views in normalized space, then renormalize, so neither view
+  // dominates because the model happened to give it a longer vector.
+  const a = l2normalize(v);
+  const b = l2normalize(await runRecognizer(alignCrop(rgb, W, H, kps, true)));
+  const sum = new Float32Array(a.length);
+  for (let i = 0; i < a.length; i++) sum[i] = a[i] + b[i];
+  return l2normalize(sum);
 }
 
 async function process(imgPath) {
+  // Full-resolution frame, used for the recognizer crops.
   const { data, info } = await sharp(imgPath).removeAlpha().toColourspace('srgb')
     .raw().toBuffer({ resolveWithObject: true });
   const W = info.width, H = info.height;
-  const dets = await detect(data, W, H);
+
+  // Detector copy: scaled so the long edge is DET_SIZE. Resizing the raw buffer
+  // avoids decoding the file a second time. Note this UPSCALES a small image to
+  // fill the canvas, which the old code did not do — a photo under 640px used to
+  // sit in the corner of a mostly-black square at reduced effective scale.
+  const small = await sharp(data, { raw: { width: W, height: H, channels: 3 } })
+    .resize(DET_SIZE, DET_SIZE, { fit: 'inside' })
+    .raw().toBuffer({ resolveWithObject: true });
+  const scale = small.info.width / W;
+  const dets = await detect(small.data, small.info.width, small.info.height, scale);
+
   const faces = [];
   for (const face of dets) {
     const w = face.box[2] - face.box[0], h = face.box[3] - face.box[1];
-    if (Math.min(w, h) < MIN_FACE) continue;
+    // Size gate in detector-canvas pixels, so the threshold means the same thing
+    // whatever resolution the source frame happens to be.
+    if (Math.min(w, h) * scale < MIN_FACE) continue;
     const desc = await embed(data, W, H, face.kps);
     faces.push({
-      box: [Math.round(face.box[0]), Math.round(face.box[1]), Math.round(w), Math.round(h)],
+      // Fractions of the frame, not pixels: an avatar crop can then come from any
+      // derivative of the photo, and the numbers survive a change of input size.
+      box: [face.box[0] / W, face.box[1] / H, w / W, h / H].map((v) => Math.round(v * 1e5) / 1e5),
       score: Math.round(face.score * 1000) / 1000,
       desc, // Float32Array(512), L2-normalized
     });

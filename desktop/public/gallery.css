@@ -292,3 +292,40 @@ body.has-scrubber main::-webkit-scrollbar { width: 0; height: 0; }
   border: 1px solid var(--border); font-size: 13px; min-width: 140px;
 }
 .person-name-input:focus { outline: none; border-color: var(--accent); }
+
+/* Corrections panel for the active person: the faces it grouped, and the other
+   groups it could be joined with. */
+.person-edit {
+  margin: 10px 4px 0; padding: 14px 16px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+}
+.person-edit-sec + .person-edit-sec { margin-top: 16px; }
+.person-edit-head { font-size: 12px; font-weight: 600; color: var(--text); margin-bottom: 10px; }
+.person-edit-head .muted { font-weight: 400; }
+.face-strip { display: flex; flex-wrap: wrap; gap: 10px; max-height: 190px; overflow-y: auto; }
+.face-strip-item {
+  position: relative; display: flex; flex-direction: column; align-items: center; gap: 4px;
+  background: none; border: none; cursor: pointer; padding: 0; width: 52px;
+}
+.face-strip-item img {
+  width: 48px; height: 48px; border-radius: 8px; object-fit: cover;
+  background: var(--surface-2); border: 2px solid transparent; transition: border-color .12s;
+}
+.face-strip-item:hover img { border-color: var(--accent); }
+.face-strip-item:disabled { opacity: .4; cursor: default; }
+/* The remove affordance only appears on hover, so the strip reads as a gallery
+   of faces rather than a row of delete buttons. */
+.face-strip-x {
+  position: absolute; top: -4px; right: -4px;
+  width: 18px; height: 18px; border-radius: 50%;
+  background: var(--danger, #d64545); color: #fff;
+  font-size: 10px; line-height: 18px; text-align: center;
+  opacity: 0; transition: opacity .12s;
+}
+.face-strip-item:hover .face-strip-x { opacity: 1; }
+.face-strip-label {
+  font-size: 10px; color: var(--muted); max-width: 52px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.face-strip-item.confirming img { border-color: var(--danger, #d64545); }
+.face-strip-item.confirming .face-strip-label { color: var(--danger, #d64545); font-weight: 600; }

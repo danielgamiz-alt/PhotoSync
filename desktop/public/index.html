@@ -85,7 +85,24 @@
         <button id="personNameSave" class="btn btn-sm">Save</button>
         <span id="personNameHint" class="muted small"></span>
         <span class="gallery-bar-spacer"></span>
+        <button id="personFixBtn" class="btn btn-ghost btn-sm" title="Remove a face that isn't them, or join this group with another">Fix grouping</button>
         <button id="faceFilterClear" class="btn btn-ghost btn-sm" title="Clear person filter">✕ Clear</button>
+      </div>
+
+      <!-- Corrections for the active person. Grouping deliberately prefers to
+           split someone in two over mixing two people together, so the repairs it
+           needs are "join these two groups" and "that face isn't them". -->
+      <div id="personEdit" class="person-edit hidden">
+        <div class="person-edit-sec">
+          <div class="person-edit-head">Faces in this group <span class="muted small">— click one that isn't them to remove it</span></div>
+          <div id="personFaces" class="face-strip"></div>
+        </div>
+        <div class="person-edit-sec">
+          <div class="person-edit-head">Same person as… <span class="muted small">— joins the two groups into one</span></div>
+          <div id="personMergeRow" class="face-strip"></div>
+          <p id="personMergeEmpty" class="muted small hidden">No other people found yet.</p>
+        </div>
+        <p id="personEditHint" class="muted small"></p>
       </div>
 
       <div id="galleryBar" class="gallery-bar hidden">
@@ -227,8 +244,8 @@
         <label class="field">
           <span>Recognition accuracy</span>
           <select id="faceModel" class="acct-select">
-            <option value="buffalo_s">Standard — fast, included</option>
-            <option value="buffalo_l">High accuracy — best at telling similar people apart (one-time ~275 MB download)</option>
+            <option value="buffalo_l">High accuracy — recommended (one-time ~275 MB download)</option>
+            <option value="buffalo_s">Basic — included, but often mixes up similar-looking people</option>
           </select>
         </label>
         <p id="faceModelHint" class="muted small"></p>
@@ -241,6 +258,11 @@
           </select>
         </label>
         <p class="muted small">Faces are processed quietly in the background and it pauses while you browse. The first run over a large library can take a while; it only ever processes each photo once.</p>
+        <p id="faceRescanNote" class="muted small hidden">
+          <strong id="faceRescanCount"></strong>
+          <button id="faceRescanFast" class="btn btn-sm">Speed this up</button>
+          <span id="faceRescanHint"></span>
+        </p>
       </div>
 
       <!-- Activity -->
