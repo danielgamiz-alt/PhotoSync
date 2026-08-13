@@ -119,7 +119,7 @@ function clusterTests() {
 }
 
 // Real FaceStore name logic on the new (engine-stamped, int8) format.
-function nameStoreTests() {
+async function nameStoreTests() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'psn-'));
   const thumbs = path.join(dir, '.thumbs');
   fs.mkdirSync(thumbs, { recursive: true });
@@ -179,6 +179,56 @@ function nameStoreTests() {
     `${survivors.length} people, ${survivors.length ? store.facesOfPerson(survivors[0].id).length : 0} faces`);
   check('facestore: a removed face stays out after re-grouping', !store.hashesForPerson(survivors[0].id).has(dropped.hash));
 
+  // ---- mid-scan consistency ------------------------------------------------
+  // A scan assigns faces one photo at a time, and assigning one face can change
+  // others (a core point takes its whole neighbourhood; a merge renumbers). What
+  // the people row says must therefore always agree with what filtering the
+  // gallery by that person actually returns — otherwise you pick a face and get
+  // someone else's photos, which is exactly what this used to do.
+  const live = fs.mkdtempSync(path.join(os.tmpdir(), 'psl-'));
+  fs.mkdirSync(path.join(live, '.thumbs'), { recursive: true });
+  const scan = new FaceStore(() => live, { recentlyActive: () => false }, packOpts);
+  if (scan.available) {
+    const shot = (hash, ...faces) => scan._record(hash, faces.map((e, i) => ({ box: [0, 0, 0.1, 0.1], score: 0.9 - i * 0.01, desc: e })));
+    // Two people, photos arriving interleaved as a real scan would deliver them.
+    shot('p1', emb(0));
+    shot('p2', emb(50));
+    shot('p3', emb(0, 0.02));
+    shot('p4', emb(50, 0.02));
+    shot('p5', emb(0, 0.04));       // third face of person A — founds them
+    shot('p6', emb(50, 0.04));      // third face of person B — founds them
+    shot('p7', emb(0, 0.06), emb(50, 0.06)); // a photo with both
+
+    const listed = scan.people({ minSize: 1 }).people;
+    check('scan: both people appear mid-scan', listed.length === 2, `got ${listed.length}`);
+    let agrees = true;
+    for (const p of listed) {
+      // Every face of this person, and so every photo, must come back from the
+      // filter — including the ones assigned by a later photo's core point.
+      const photos = scan.hashesForPerson(p.id);
+      if (photos.size !== p.count) agrees = false;
+    }
+    check('scan: filtering by a person returns exactly their photos',
+      agrees, listed.map((p) => `#${p.id} says ${p.count} photos, filter gives ${scan.hashesForPerson(p.id).size}`).join('; '));
+    const a = listed.find((p) => scan.hashesForPerson(p.id).has('p1'));
+    const b = listed.find((p) => scan.hashesForPerson(p.id).has('p2'));
+    check('scan: the two people stay separate', a && b && a.id !== b.id);
+    check('scan: neither person picks up the other\'s photos',
+      a && b && !scan.hashesForPerson(a.id).has('p2') && !scan.hashesForPerson(b.id).has('p1'));
+    check('scan: a photo holding both people is in both', a && b
+      && scan.hashesForPerson(a.id).has('p7') && scan.hashesForPerson(b.id).has('p7'));
+
+    // Persisting must write the corrected ids, not the mid-scan ones — faces.json
+    // seeds the index on the next launch.
+    scan._flush().then(() => {
+      const saved = JSON.parse(fs.readFileSync(path.join(live, '.thumbs', 'faces.json'), 'utf8'));
+      const reloaded = new FaceStore(() => live, { recentlyActive: () => false }, packOpts);
+      const same = reloaded.people({ minSize: 1 }).people.length === listed.length
+        && listed.every((p) => reloaded.hashesForPerson(p.id).size === p.count);
+      check('scan: the grouping survives a save + reload', same && saved.engine === ENGINE);
+    });
+  }
+
   // Engine mismatch wipes stale data instead of mixing it in.
   const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'pse-'));
   fs.mkdirSync(path.join(dir2, '.thumbs'), { recursive: true });
@@ -214,7 +264,7 @@ function modelPackTests() {
 
 async function main() {
   clusterTests();
-  nameStoreTests();
+  await nameStoreTests();
   modelPackTests();
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'psf-'));

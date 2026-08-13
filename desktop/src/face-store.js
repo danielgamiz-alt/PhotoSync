@@ -225,6 +225,10 @@ class FaceStore {
 
   async _flush() {
     if (this._saveTimer) { clearTimeout(this._saveTimer); this._saveTimer = null; }
+    // Copy the index's assignments onto the records first. faces.json is what
+    // seeds the index on the next launch, so persisting the stale `person` values
+    // would bake a wrong grouping in permanently.
+    if (this._dirtyItems && this._index) this._stamp();
     try {
       await fsp.mkdir(this._file(''), { recursive: true });
       if (this._dirtyItems && this._items) {
@@ -312,13 +316,26 @@ class FaceStore {
     // The input is a large full-frame render kept only for this step; boxes are
     // stored as fractions so an avatar can later be cut from any derivative.
     await this.thumbnailer.dropFaceInput(m.hash);
+    this._record(m.hash, detected);
+  }
+
+  /**
+   * Store one photo's detected faces and assign each to a person. Split out of
+   * `_process` so the incremental path can be tested without models or images.
+   *
+   * Note the `person` written here is only what was true the moment each face was
+   * added — assigning a face can change others (see the note above the queries),
+   * so nothing should read these values back. They are refreshed from the index
+   * before being persisted.
+   */
+  _record(hash, detected) {
     const index = this._loadIndex();
     const rec = {
       faces: detected.map((f) => ({ box: f.box, score: f.score, person: null, emb: f.desc && Float32Array.from(f.desc) })),
     };
-    this._loadItems().set(m.hash, rec);
+    this._loadItems().set(hash, rec);
     rec.faces.forEach((f, idx) => {
-      if (f.emb) f.person = index.add(f.emb, { hash: m.hash, faceIdx: idx, score: f.score });
+      if (f.emb) f.person = index.add(f.emb, { hash, faceIdx: idx, score: f.score });
     });
     this._dirtyItems = true;
     if (detected.length) {
@@ -327,6 +344,7 @@ class FaceStore {
       if (this._sinceSweep >= sweepInterval(index.n)) this._sweep();
     }
     this._scheduleSave();
+    return rec;
   }
 
   /**
@@ -470,13 +488,19 @@ class FaceStore {
 
   // ---- queries -------------------------------------------------------------
 
+  // Everything below answers from the index, never from the cached face records.
+  // The index is the only place person ids are correct at all times: assigning
+  // one face routinely changes others (a core point takes its whole
+  // neighbourhood, and a merge renumbers), so the copy held in `_items` is stale
+  // between stamps — reading it made the gallery filter disagree with the people
+  // row about who is in which group.
+
   _clusterNames() {
     const map = new Map();
-    const items = this._loadItems();
+    const index = this._loadIndex();
     for (const [key, name] of this._loadNames()) {
       const { hash, idx } = parseAnchor(key);
-      const rec = items.get(hash);
-      const person = rec && rec.faces && rec.faces[idx] && rec.faces[idx].person;
+      const person = index.personOf(hash, idx);
       if (person != null && !map.has(person)) map.set(person, name);
     }
     return map;
@@ -501,9 +525,8 @@ class FaceStore {
     const out = new Set();
     if (!this._enabled) return out;
     const pid = Number(id);
-    for (const [hash, rec] of this._loadItems()) {
-      if (rec.faces.some((f) => f.person === pid)) out.add(hash);
-    }
+    const index = this._loadIndex();
+    for (let r = 0; r < index.n; r++) if (index.meta[r].person === pid) out.add(index.meta[r].hash);
     return out;
   }
 
